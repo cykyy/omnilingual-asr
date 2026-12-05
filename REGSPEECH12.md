@@ -48,3 +48,8 @@ Commands: `HOW-TO-RUN.md`. Full guide: `FINETUNING_GUIDE.md`. Inference: `INFERE
 The original training server is gone. [`scripts/rerun/`](scripts/rerun/README.md) re-runs the
 thesis training on a rented GPU and records the hardware, timings, epoch count, checkpoint hash
 and test results.
+
+The training was re-run in December 2026 with four seeds on three GPU types. Test WER was
+73.44 ± 0.13% (UER 35.56 ± 0.03%), against 72.97% for the released model, so the result
+reproduces within about half a point. The released model itself scores 72.97% again on the full
+test set. Details: [`scripts/rerun/README.md`](scripts/rerun/README.md#results-of-the-december-2026-re-run).

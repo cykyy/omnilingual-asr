@@ -105,3 +105,33 @@ the epoch count, the checkpoint hash and the LM results.
   from different GPU hardware; a large difference means something is wrong.
 - `eval_new`: near 72.97%. GPU training is not bit-for-bit repeatable, so it will not match
   exactly; how close it lands is what this run measures.
+
+## Results of the December 2026 re-run
+
+Run on 5 December 2026 on AWS SageMaker, one GPU per run, with this script unchanged except
+for the fixes in commit `241dffb`. Test split, 2,132 clips, strict scoring.
+
+**Setup checks** (on an L4):
+
+| Check | Thesis | Re-run |
+|---|---|---|
+| Zero-shot base model | 97.93% WER, 81.74% UER | 97.95% WER, 81.74% UER |
+| Released Hugging Face model | 72.97% WER, 35.44% UER | 72.97% WER, 35.46% UER |
+
+Both match to within 0.02 points, the expected effect of different GPU hardware.
+
+**New training runs** (same config as the thesis, 10,000 steps):
+
+| Seed | GPU | Test WER | Test UER | Training time | Checkpoint SHA-256 (first 12) |
+|---|---|---|---|---|---|
+| 2 (thesis seed) | NVIDIA L4 | 73.46% | 35.55% | 6 h 43 min | `5e0728dd8ab3` |
+| 3 | NVIDIA L4 | 73.25% | 35.59% | 6 h 42 min | `9d73f44af04d` |
+| 4 | NVIDIA A10G | 73.51% | 35.59% | 5 h 38 min | `11b657ef3fa3` |
+| 5 | NVIDIA L40S | 73.54% | 35.52% | 2 h 21 min | `9c6388868de5` |
+| **Mean ± SD** | | **73.44 ± 0.13%** | **35.56 ± 0.03%** | | |
+
+- All four runs trained for 13.6 epochs (17,049 training clips, 231,881 clips seen).
+- The released model's 72.97% sits 0.47 points below the re-run mean. Even seed 2 gives
+  73.46%, because GPU training is not bit-for-bit repeatable.
+- Character-level error (UER) matches the thesis closely: 35.56% vs 35.44%.
+- The L4 runs took about 6.7 h, close to the thesis's ~6.4 h.
