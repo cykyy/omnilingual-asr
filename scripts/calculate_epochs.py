@@ -433,7 +433,7 @@ def main():
         print(f"""
 | Parameter | Value |
 |-----------|-------|
-| Training samples | {training_samples:,} |
+| Training samples | {f"{training_samples:,}" if training_samples else "unknown (pass --manifest)"} |
 | Training steps | {step_nr:,} |""")
         if log_stats:
             print(f"| Total examples processed | {log_stats['total_examples']:,} |")

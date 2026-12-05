@@ -87,7 +87,8 @@ step_setup() {
         (cd "$HOME/kenlm/build" && cmake .. >/dev/null && make -j"$(nproc)" lmplz build_binary)
     fi
     python -c "import fairseq2, torch, torchaudio, pyarrow, pyctcdecode, kenlm; from omnilingual_asr.models.inference.pipeline import ASRInferencePipeline; print('fairseq2', fairseq2.__version__, 'torch', torch.__version__, 'cuda', torch.cuda.is_available())"
-    "$KENLM_BIN/lmplz" --help >/dev/null 2>&1 && echo "KenLM binaries OK"
+    # lmplz --help exits non-zero, so check that the binaries exist instead of running them.
+    [[ -x "$KENLM_BIN/lmplz" && -x "$KENLM_BIN/build_binary" ]] && echo "KenLM binaries OK"
 }
 
 step_data() {
@@ -126,8 +127,10 @@ EOF
 
 step_train() {
     note "train start (seed $SEED)"
+    # The seed overrides go before --config-file: --config takes several values and would
+    # otherwise swallow the output folder.
     # shellcheck disable=SC2046
-    python -m workflows.recipes.wav2vec2.asr --config-file "$TRAIN_CONFIG" $(seed_overrides) "$OUT" \
+    python -m workflows.recipes.wav2vec2.asr $(seed_overrides) --config-file "$TRAIN_CONFIG" "$OUT" \
         2>&1 | tee "$ART/train_seed${SEED}.log"
     note "train end (seed $SEED)"
 }
@@ -142,7 +145,8 @@ step_eval_new() {
 }
 
 step_epochs() {
-    python scripts/calculate_epochs.py --output-dir "$(run_dir)" | tee "$ART/epochs_seed${SEED}.txt"
+    python scripts/calculate_epochs.py --output-dir "$(run_dir)" \
+        --manifest dataset/regspeech12/data_manifest/train.tsv | tee "$ART/epochs_seed${SEED}.txt"
 }
 
 step_lm() {
