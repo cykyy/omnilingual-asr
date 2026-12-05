@@ -23,7 +23,7 @@ digraph methodology {
         fillcolor="#E6F0E4", color="#4F7A48"];
     T  [label=<<b>3 · TOKENIZATION</b><br/>Character-level<br/>omniASR_tokenizer_written_v2<br/>No text normalization>,
         fillcolor="#FFF3D6", color="#B38B2F"];
-    M  [label=<<b>4 · MODEL</b><br/>Wav2Vec2 encoder (CNN + Transformer, 320×↓)<br/>→ CTC head (omniASR_CTC_300M_v2, 325M params)<br/>Pretrained → fine-tuned>,
+    M  [label=<<b>4 · MODEL</b><br/>Wav2Vec2 encoder (CNN + Transformer, 320×↓)<br/>→ CTC head (omniASR_CTC_300M_v2, 326M params)<br/>Pretrained → fine-tuned>,
         fillcolor="#FDE2CE", color="#B45C2E"];
     TR [label=<<b>5 · TRAINING</b><br/>CTC loss · AdamW (β=0.9/0.98, wd=0.01)<br/>bfloat16 · length batching · grad. accum. 8<br/>Warmup 10% → Hold 40% → Decay 50% · 10K steps>,
         fillcolor="#E8DDF5", color="#6B3FA0"];

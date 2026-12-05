@@ -170,7 +170,7 @@ spine = [
     ], 11.8, NODE_H_BIG),
     ("model", "4 · MODEL", [
         "Wav2Vec2 encoder  (CNN + Transformer, 320×↓)",
-        "→  CTC head  (omniASR_CTC_300M_v2, 325M params)",
+        "→  CTC head  (omniASR_CTC_300M_v2, 326M params)",
         "Pretrained → fine-tuned",
     ], 10.1, NODE_H_BIG),
     ("train", "5 · TRAINING", [
