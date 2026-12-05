@@ -130,8 +130,9 @@ Both match to within 0.02 points, the expected effect of different GPU hardware.
 | 5 | NVIDIA L40S | 73.54% | 35.52% | 2 h 21 min | `9c6388868de5` |
 | **Mean ± SD** | | **73.44 ± 0.13%** | **35.56 ± 0.03%** | | |
 
-- All four runs trained for 13.6 epochs (17,049 training clips, 231,881 clips seen).
+- All four runs trained for 13.6 epochs (17,049 training clips, 231,881–231,916 clips seen).
 - The released model's 72.97% sits 0.47 points below the re-run mean. Even seed 2 gives
-  73.46%, because GPU training is not bit-for-bit repeatable.
+  73.46%, because of run-to-run variation (data order,
+  GPU arithmetic and hardware all differ between runs).
 - Character-level error (UER) matches the thesis closely: 35.56% vs 35.44%.
 - The L4 runs took about 6.7 h, close to the thesis's ~6.4 h.
