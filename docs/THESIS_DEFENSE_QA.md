@@ -82,7 +82,7 @@ A. No. WER is computed by fairseq2's stock `WerMetric` (`workflows/recipes/wav2v
 ## D. Model & Tokenizer
 
 **Q14. Which model did you fine-tune?**
-A. `omniASR_CTC_300M_v2`: 325,494,996 parameters, family `wav2vec2_asr`, architecture `300m_v2`. A wav2vec 2.0 encoder with a CTC head.
+A. `omniASR_CTC_300M_v2`: 325,982,896 parameters, family `wav2vec2_asr`, architecture `300m_v2`. A wav2vec 2.0 encoder with a CTC head.
 
 **Q15. What does the architecture look like end-to-end?**
 A. Raw 16 kHz waveform → wav2vec 2.0 CNN feature extractor → Transformer encoder (contextualized representations) → linear CTC projection over the tokenizer vocabulary → CTC loss during training / greedy argmax + duplicate collapse at inference. For the 1B variant, the CTC head is replaced with an autoregressive LLaMA decoder (`wav2vec2_llama`).
@@ -430,7 +430,7 @@ A. A model of the probability distribution over token sequences; in ASR it re-ra
 A. Meta's research library for sequence modelling (the successor to fairseq). OmniLingual ASR is built on it, and this project uses its training loop, dataset abstractions, WerMetric, and beam-search generator.
 
 **Q92. What is a "parameter" and what does "300M" / "1B" mean?**
-A. A **parameter** is one learnable weight inside the neural network. "300M" means ~300 million parameters (exactly 325,494,996 for our model); "1B" means ~1 billion. More parameters = more capacity but also more memory, compute, and data required to train well.
+A. A **parameter** is one learnable weight inside the neural network. "300M" means ~300 million parameters (exactly 325,982,896 for our model); "1B" means ~1 billion. More parameters = more capacity but also more memory, compute, and data required to train well.
 
 ---
 
