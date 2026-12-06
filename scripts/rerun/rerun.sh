@@ -11,6 +11,7 @@
 #
 # Steps, in order: env setup data eval_baseline eval_released train eval_new
 # epochs lm pack. Each writes its own log to rerun_artifacts/<step>.log.
+# `llm` (paid LLM API step) runs only when named: bash scripts/rerun/rerun.sh llm
 
 set -euo pipefail
 
@@ -75,8 +76,8 @@ step_setup() {
         echo "Not root or no apt-get: install libsndfile1 (and cmake + boost for KenLM) yourself."
     fi
     pip install -e .
-    pip install kagglehub pandas openpyxl soundfile tqdm tensorboard pyctcdecode \
-        https://github.com/kpu/kenlm/archive/master.zip
+    pip install kagglehub pandas openpyxl soundfile tqdm tensorboard pyctcdecode flashlight-text \
+        anthropic openai https://github.com/kpu/kenlm/archive/master.zip
     # fairseq2 0.6 pins torch 2.8 and NumPy 1.x. Without these pins pip can pull a newer
     # torchaudio (crashes on import) and a pyarrow that needs NumPy 2 (seen in testing).
     pip install "torchaudio==2.8.0" "pyarrow>=20,<21"
@@ -149,17 +150,52 @@ step_epochs() {
         --manifest dataset/regspeech12/data_manifest/train.tsv | tee "$ART/epochs_seed${SEED}.txt"
 }
 
+LM_DIR="$ART/lm"
+TRAIN_TXT=dataset/regspeech12/data_manifest/train.wrd
+VALID_TXT=dataset/regspeech12/data_manifest/valid.wrd
+
 step_lm() {
-    # n-gram LM decoding of the released model (scripts/lm/README.md).
+    # Language-model decoding of the released model (scripts/lm/README.md). Every LM
+    # learns from training transcripts only; every setting is chosen on validation;
+    # the test split is decoded once per system.
     python scripts/lm/dump_logits.py --model-card released_300m --splits valid test \
-        --out-dir "$ART/lm/logits"
-    for mode in raw nopunct; do
-        python scripts/lm/build_lm.py --text dataset/regspeech12/data_manifest/train.wrd \
-            --order 4 --mode "$mode" --out-dir "$ART/lm/lm_${mode}_4" --kenlm-bin "$KENLM_BIN"
+        --out-dir "$LM_DIR/logits"
+    local o
+    for o in 3 4 5; do
+        python scripts/lm/build_lm.py --text "$TRAIN_TXT" --order "$o" --mode raw \
+            --out-dir "$LM_DIR/lm_word_raw_$o" --kenlm-bin "$KENLM_BIN"
     done
-    python scripts/lm/decode_lm.py --logits-dir "$ART/lm/logits" \
-        --lm "$ART/lm/lm_raw_4/lm.4gram.bin" "$ART/lm/lm_nopunct_4/lm.4gram.bin" \
-        --out-dir "$ART/lm/results"
+    for o in 6 8 10; do
+        python scripts/lm/build_lm.py --text "$TRAIN_TXT" --unit token --order "$o" --mode raw \
+            --labels "$LM_DIR/logits/labels.json" --out-dir "$LM_DIR/lm_token_raw_$o" --kenlm-bin "$KENLM_BIN"
+    done
+    python scripts/lm/nlm.py --train-text "$TRAIN_TXT" --valid-text "$VALID_TXT" \
+        --labels "$LM_DIR/logits/labels.json" --out-dir "$LM_DIR/nlm"
+    python scripts/lm/decode_lm.py --logits-dir "$LM_DIR/logits" \
+        --lm "$LM_DIR"/lm_word_raw_*/lm.*gram.bin "$LM_DIR"/lm_token_raw_*/lm.*gram.bin \
+        --out-dir "$LM_DIR/results"
+    # Rescoring uses the word and token LM that decode_lm.py chose on validation.
+    local chosen="$LM_DIR/results/metrics.json"
+    python scripts/lm/rescore_nbest.py --logits-dir "$LM_DIR/logits" --nbest-dir "$LM_DIR/results" \
+        --word-lm "$(python -c "import json;print(json.load(open('$chosen'))['chosen']['word']['lm'])")" \
+        --token-lm "$(python -c "import json;print(json.load(open('$chosen'))['chosen']['token']['lm'])")" \
+        --nlm "$LM_DIR/nlm" --out-dir "$LM_DIR/rescore"
+    python scripts/lm/analyze.py --train-text "$TRAIN_TXT" \
+        --hyps "$LM_DIR/results/test_hyps.tsv" "$LM_DIR/rescore/test_hyps.tsv" --out "$LM_DIR/analysis.txt"
+}
+
+step_llm() {
+    # Optional, paid: LLMs correct the rescored n-best lists (scripts/lm/llm_correct.py).
+    # Not part of the default steps. Default models: Claude (ANTHROPIC_API_KEY or
+    # `ant auth login`) and GPT (OPENAI_API_KEY); override with LLM_MODELS, e.g.
+    # LLM_MODELS="bedrock:claude-opus-5-5 openai:gpt-6.2-astra". Only needs the small
+    # rescored_*.jsonl files, so it can also run on a laptop after the GPU job.
+    # shellcheck disable=SC2086
+    python scripts/lm/llm_correct.py --rescored-dir "$LM_DIR/rescore" --labels "$LM_DIR/logits/labels.json" \
+        --train-text "$TRAIN_TXT" --models ${LLM_MODELS:-anthropic:claude-opus-5-5 openai:gpt-6.2-astra} \
+        --test-all-models --out-dir "$LM_DIR/llm"
+    python scripts/lm/analyze.py --train-text "$TRAIN_TXT" --hyps "$LM_DIR/results/test_hyps.tsv" \
+        "$LM_DIR/rescore/test_hyps.tsv" "$LM_DIR/llm/test_hyps.tsv" --out "$LM_DIR/analysis.txt"
 }
 
 step_pack() {
@@ -182,7 +218,7 @@ STEPS=("$@")
 
 for s in "${STEPS[@]}"; do
     if ! declare -F "step_$s" >/dev/null; then
-        echo "Unknown step '$s'. Steps: ${ALL[*]}" >&2
+        echo "Unknown step '$s'. Steps: ${ALL[*]} llm" >&2
         exit 1
     fi
     note "step $s: start"

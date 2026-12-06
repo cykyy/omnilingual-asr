@@ -1,18 +1,37 @@
-"""Step 2 (any machine with KenLM): build the n-gram language model.
+"""Step 2 (any machine with KenLM): build an n-gram language model.
 
 The LM is trained on training transcripts only. Never add valid or test text:
 that leaks the answers and reviewers will reject the result.
 
+Two kinds of LM:
+
+* --unit word (default): a word n-gram, used by pyctcdecode. Words it has not
+  seen in training only get a fixed penalty, so it pushes towards known words,
+  which matters for dialects with no standard spelling.
+* --unit token: an n-gram over the model's own output units (letters and
+  signs), with "|" between words. Used by the lexicon-free flashlight decoder,
+  so it scores unseen words letter by letter. Needs --labels (labels.json from
+  dump_logits.py) to split text the same way the model does. Use a higher
+  order (6-10) than for words.
+
     python scripts/lm/build_lm.py \
         --text dataset/regspeech12/data_manifest/train.wrd \
-        --order 4 --mode raw --out-dir lm_work/lm_raw_4
+        --order 4 --mode raw --out-dir lm_work/lm_word_raw_4
 
-    # Extra dialect text (e.g. Vashantor, Kothon), if the licence allows:
+    python scripts/lm/build_lm.py \
+        --text dataset/regspeech12/data_manifest/train.wrd \
+        --unit token --labels lm_work/logits/labels.json \
+        --order 8 --mode raw --out-dir lm_work/lm_token_raw_8
+
+    # Extra dialect text (e.g. Vashantor, Kothon), if the licence allows and it is
+    # checked against the test transcripts first:
     python scripts/lm/build_lm.py --text train.wrd extra_dialect.txt ...
 
---mode raw keeps punctuation attached to words, matching strict WER.
+--mode raw keeps punctuation, matching strict WER.
 --mode nopunct strips punctuation first; it usually helps "WER (no punct)".
-Build both and let decode_lm.py compare them on the validation split.
+
+Writes lm.<order>gram.bin plus lm_info.json (what kind of LM it is, which
+decode_lm.py reads), and unigrams.txt for word LMs.
 
 Needs the KenLM binaries `lmplz` and `build_binary` on PATH, or pass
 --kenlm-bin. See scripts/lm/README.md for installation.
@@ -22,13 +41,14 @@ from __future__ import annotations
 
 import argparse
 import collections
+import json
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lm_metrics import no_punct, strict  # noqa: E402
+from lm_metrics import WORD_SEP, make_unit_splitter, no_punct, strict, token_line  # noqa: E402
 
 
 def find_tool(name: str, kenlm_bin: Path | None) -> str:
@@ -48,6 +68,8 @@ def main() -> None:
     p.add_argument("--text", type=Path, nargs="+", required=True, help="one sentence per line")
     p.add_argument("--order", type=int, default=4)
     p.add_argument("--mode", choices=["raw", "nopunct"], default="raw")
+    p.add_argument("--unit", choices=["word", "token"], default="word")
+    p.add_argument("--labels", type=Path, default=None, help="labels.json (needed for --unit token)")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--kenlm-bin", type=Path, default=None)
     p.add_argument("--memory", default="20%", help="lmplz -S value")
@@ -67,13 +89,28 @@ def main() -> None:
     if not lines:
         raise SystemExit("No text lines found.")
 
+    info = {"unit": args.unit, "order": args.order, "mode": args.mode,
+            "text": [str(t) for t in args.text], "lines": len(lines)}
+    if args.unit == "token":
+        if args.labels is None:
+            raise SystemExit("--unit token needs --labels (labels.json from dump_logits.py)")
+        labels = json.loads(args.labels.read_text(encoding="utf-8"))["labels"]
+        if WORD_SEP in labels:
+            raise SystemExit(f"'{WORD_SEP}' is a model label; pick another word separator.")
+        split_units = make_unit_splitter(labels)
+        corpus_lines = [token_line(l, split_units) for l in lines]
+        info["word_sep"] = WORD_SEP
+    else:
+        corpus_lines = lines
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     corpus = args.out_dir / "corpus.txt"
-    corpus.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    corpus.write_text("\n".join(corpus_lines) + "\n", encoding="utf-8")
     counts = collections.Counter(w for l in lines for w in l.split())
-    (args.out_dir / "unigrams.txt").write_text(
-        "\n".join(w for w, _ in counts.most_common()) + "\n", encoding="utf-8"
-    )
+    if args.unit == "word":
+        (args.out_dir / "unigrams.txt").write_text(
+            "\n".join(w for w, _ in counts.most_common()) + "\n", encoding="utf-8"
+        )
 
     arpa = args.out_dir / f"lm.{args.order}gram.arpa"
     binary = args.out_dir / f"lm.{args.order}gram.bin"
@@ -87,10 +124,13 @@ def main() -> None:
             stdin=src, stdout=dst, check=True,
         )
     subprocess.run([build_binary, str(arpa), str(binary)], check=True)
+    info.update(words=sum(counts.values()), distinct_words=len(counts))
+    (args.out_dir / "lm_info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False),
+                                               encoding="utf-8")
 
-    print(f"\n{len(lines)} lines, {sum(counts.values())} words, {len(counts)} distinct words")
-    print(f"LM:       {binary}")
-    print(f"Unigrams: {args.out_dir / 'unigrams.txt'}")
+    print(f"\n{args.unit} LM, order {args.order}, mode {args.mode}: {len(lines)} lines, "
+          f"{sum(counts.values())} words, {len(counts)} distinct words")
+    print(f"LM: {binary}")
 
 
 if __name__ == "__main__":

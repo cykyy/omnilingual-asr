@@ -1,21 +1,49 @@
-# n-gram LM decoding for the CTC model
+# Language-model decoding for the CTC model
 
 The thesis model decodes greedily: it picks the best letter in each frame and never checks
-whether the words are real. These scripts add a word-level n-gram language model (KenLM)
-through beam search (pyctcdecode), tune it on the validation split, and score the test
-split once. Nothing in the model or training changes.
+whether the words are real. These scripts add language models on top of the same model,
+in three tiers. Nothing in the model or its training changes; the audio model runs once.
+
+| Tier | What | Script |
+|---|---|---|
+| 1 | Beam search + **word n-gram** (KenLM, pyctcdecode) | `decode_lm.py` |
+| 2 | Beam search + **token n-gram** over the model's own letters (lexicon-free flashlight decoder), so unseen dialect spellings are scored letter by letter | `decode_lm.py` |
+| 2 | **n-best rescoring**: pool both beams, rescore with the model's own score, both n-grams and a small **neural LM** (`nlm.py`) | `rescore_nbest.py` |
+| 3 | **LLM correction** (optional, paid): an LLM reads the rescored top hypotheses and writes the transcript, keeping dialect spelling. Claude and GPT are compared under the same protocol | `llm_correct.py` |
+| — | Vocabulary analysis: how each system handles words not in the training text | `analyze.py` |
+
+## Rules (what makes the result valid)
+
+- Every LM (word, token, neural) learns from **training transcripts only**. The scripts
+  refuse files named `valid`, `test` or `dev` as training text.
+- Every setting (LM file, weights, prompt variant) is **chosen on the validation split**.
+  The test split is decoded **once** per system. Never re-tune after looking at test.
+- LLM few-shot examples come from validation only, never test, never the clip itself.
+- Every LLM x prompt variant is compared on the same validation clips; the test split
+  is run once per model, with that model's best variant.
+- Report greedy next to every new row, with the paired-bootstrap 95% interval the scripts
+  print, and the n-best oracle (the best any rescorer or LLM could do with these lists).
+
+## Steps
 
 | Step | Script | Where | Needs |
 |---|---|---|---|
 | 1 | `dump_logits.py` | GPU server | fairseq2 env, model, RegSpeech12 audio |
-| 2 | `build_lm.py` | anywhere | KenLM binaries `lmplz`, `build_binary` |
-| 3 | `decode_lm.py` | anywhere (CPU, many cores help) | `pyctcdecode`, `kenlm` Python module |
-| check | `selftest.py` | anywhere | same as step 3 |
+| 2 | `build_lm.py` (word and token) | anywhere | KenLM binaries `lmplz`, `build_binary` |
+| 3 | `nlm.py` | GPU helps; CPU works | PyTorch |
+| 4 | `decode_lm.py` | CPU, many cores help | `pyctcdecode`, `kenlm`, `flashlight-text`, `torchaudio` |
+| 5 | `rescore_nbest.py` | CPU | as step 4 |
+| 6 | `llm_correct.py` (optional) | anywhere | `anthropic`, `openai`; a Claude API key (or AWS credentials for Bedrock) and an OpenAI API key |
+| 7 | `analyze.py` | anywhere | nothing extra |
+| check | `selftest.py` | anywhere | as steps 4–7 (no model, no GPU, no API) |
 
-## Install (on the server)
+On the AWS / rented-GPU route, `scripts/rerun/rerun.sh` runs steps 1–5 and 7 as its `lm`
+step (after `env setup data eval_released`), and step 6 as its separate `llm` step.
+
+## Install
 
 ```bash
-pip install pyctcdecode https://github.com/kpu/kenlm/archive/master.zip
+pip install pyctcdecode flashlight-text anthropic openai https://github.com/kpu/kenlm/archive/master.zip
 ```
 
 KenLM binaries (Ubuntu):
@@ -25,72 +53,121 @@ sudo apt install build-essential cmake libboost-system-dev libboost-thread-dev l
 git clone https://github.com/kpu/kenlm.git ~/kenlm && cd ~/kenlm && mkdir -p build && cd build && cmake .. && make -j"$(nproc)" lmplz build_binary
 ```
 
-The binaries end up in `~/kenlm/build/bin`. Pass that folder as `--kenlm-bin`.
-
-Check the decoding side works before using the real model:
+Check everything except the real model works:
 
 ```bash
 python scripts/lm/selftest.py
 ```
 
-It should end with `SELFTEST PASSED`.
+It builds fake model scores from real Bangla transcripts and runs every script end to end
+(LLM step with `--provider mock`, no API call). It should end with `SELFTEST PASSED`. Its
+numbers mean nothing; it only shows the pipeline runs.
 
-## Run
+## Run by hand
 
-All commands run from the repo root.
+All commands from the repo root. `M=dataset/regspeech12/data_manifest`.
 
-**1. Save the model's scores** for valid and test (a few minutes on one GPU):
+**1. Save the model's scores** for valid and test:
 
 ```bash
 python scripts/lm/dump_logits.py --model-card bn_regional_CTC_300M_v2 --manifest-dir dataset/regspeech12/data_manifest --splits valid test --out-dir lm_work/logits
 ```
 
-To use the local step-10,000 checkpoint instead of the Hugging Face download, edit the
-`checkpoint:` line of `bn_regional_CTC_300M_v2` in
-`src/omnilingual_asr/cards/models/rc_models_v2.yaml`.
+**Stop here if the numbers are off.** It prints greedy WER and UER for test. They should be
+close to the thesis: **WER 72.97%**, **UER about 35.4–35.5%**.
 
-**Stop here if the numbers are off.** The script prints greedy WER and UER for the test
-split. They should be close to the thesis numbers: **WER 72.97%** and **UER about 35.4–35.5%**.
-Our UER counts characters and spaces; fairseq2's counts token ids, so expect a small
-difference (35.49% vs 35.44% on the committed transcripts). If WER is far from 72.97%, the
-audio processing or checkpoint differs from the thesis run; fix that first.
-
-**2. Build two LMs** from training text only (with and without punctuation):
+**2. Build the n-grams** (orders are tried on validation in step 4):
 
 ```bash
-python scripts/lm/build_lm.py --text dataset/regspeech12/data_manifest/train.wrd --order 4 --mode raw --out-dir lm_work/lm_raw_4 --kenlm-bin ~/kenlm/build/bin
+python scripts/lm/build_lm.py --text dataset/regspeech12/data_manifest/train.wrd --order 4 --out-dir lm_work/lm_word_raw_4 --kenlm-bin ~/kenlm/build/bin
 ```
 
 ```bash
-python scripts/lm/build_lm.py --text dataset/regspeech12/data_manifest/train.wrd --order 4 --mode nopunct --out-dir lm_work/lm_nopunct_4 --kenlm-bin ~/kenlm/build/bin
+python scripts/lm/build_lm.py --text dataset/regspeech12/data_manifest/train.wrd --unit token --labels lm_work/logits/labels.json --order 8 --out-dir lm_work/lm_token_raw_8 --kenlm-bin ~/kenlm/build/bin
 ```
 
-The script refuses files named `valid`, `test` or `dev`. Extra dialect text (Vashantor,
-Kothon) can be added as more `--text` files if its licence allows; report it as a separate
-row in the paper.
+`rerun.sh` builds word orders 3, 4, 5 and token orders 6, 8, 10.
 
-**3. Tune and decode:**
+**3. Train the neural LM:**
 
 ```bash
-python scripts/lm/decode_lm.py --logits-dir lm_work/logits --lm lm_work/lm_raw_4/lm.4gram.bin lm_work/lm_nopunct_4/lm.4gram.bin --out-dir lm_work/results
+python scripts/lm/nlm.py --train-text dataset/regspeech12/data_manifest/train.wrd --valid-text dataset/regspeech12/data_manifest/valid.wrd --labels lm_work/logits/labels.json --out-dir lm_work/nlm
 ```
 
-It tries every LM × alpha × beta on 600 random validation clips (`--tune-limit 0` uses all),
-picks the best by strict WER (`--tune-metric nwer` to pick by WER without punctuation),
-then decodes the test split once.
+**4. Tune and decode** (all LMs at once; each kind is tuned separately):
 
-## What you get in `lm_work/results`
+```bash
+python scripts/lm/decode_lm.py --logits-dir lm_work/logits --lm lm_work/lm_word_raw_*/lm.*gram.bin lm_work/lm_token_raw_*/lm.*gram.bin --out-dir lm_work/results
+```
 
-- `report.txt`: greedy vs beam-no-LM vs beam+LM on test (strict WER, WER without
-  punctuation, UER, CER); the change with a 95% paired-bootstrap interval; per-region WER
-  and UER.
-- `metrics.json`: the same numbers, plus the chosen LM, alpha, beta and beam width.
-- `test_hyps.tsv`: every clip's reference, greedy output and LM output, for error analysis.
-- `tuning_grid.csv`: every validation setting tried.
+Tries every LM × alpha × beta on 600 random validation clips (`--tune-limit 0` = all), then
+decodes test once per kind and saves the top 16 hypotheses of each clip (`nbest_*.jsonl`).
 
-## Rules for the paper
+**5. Rescore the pooled n-best** with the word and token LM that step 4 chose
+(see `lm_work/results/metrics.json` → `chosen`):
 
-- Choose the LM and alpha/beta on validation only. Never re-tune after looking at test.
-- Report greedy and beam+LM side by side, with the bootstrap interval.
-- Say what text the LM was trained on and its size (`build_lm.py` prints it).
+```bash
+python scripts/lm/rescore_nbest.py --logits-dir lm_work/logits --nbest-dir lm_work/results --word-lm lm_work/lm_word_raw_4/lm.4gram.bin --token-lm lm_work/lm_token_raw_8/lm.8gram.bin --nlm lm_work/nlm --out-dir lm_work/rescore
+```
+
+**6. LLM correction (optional, paid).** Look at a prompt first, without calling the API:
+
+```bash
+python scripts/lm/llm_correct.py --rescored-dir lm_work/rescore --dry-run
+```
+
+API keys go in your own terminal, never in a file in the repo:
+`ANTHROPIC_API_KEY` (or `ant auth login`) for Claude, `OPENAI_API_KEY` for GPT. For
+Claude through Amazon Bedrock instead, use the model spec `bedrock:claude-opus-5-5`
+with your AWS login (and `--aws-region`).
+
+```bash
+python scripts/lm/llm_correct.py --rescored-dir lm_work/rescore --labels lm_work/logits/labels.json --train-text dataset/regspeech12/data_manifest/train.wrd --models anthropic:claude-opus-5-5 openai:gpt-6.2-astra --test-all-models --out-dir lm_work/llm
+```
+
+For each model it compares zero-shot and 5-shot (same region) prompts on the same 300
+validation clips. With `--test-all-models` every model then runs on all 2,132 test clips
+with its own best variant; without it, only the overall best runs on test. Reasoning
+effort is the same for every model (`--effort low` by default). Every answer is saved to
+`responses.jsonl` as it arrives, so a stopped run resumes without paying twice. The report
+prints each model's tokens and cost at its vendor's list price.
+
+Smoke test first (a few cents): add `--tune-limit 10 --validation-only`. It runs every
+model and prompt variant on 10 validation clips, prints the WER, any errors or refusals,
+and the tokens and cost so far, and stops before test. Use a fresh `--out-dir` for it, so
+the real run starts from a clean `responses.jsonl`.
+
+**7. Vocabulary analysis:**
+
+```bash
+python scripts/lm/analyze.py --train-text dataset/regspeech12/data_manifest/train.wrd --hyps lm_work/results/test_hyps.tsv lm_work/rescore/test_hyps.tsv lm_work/llm/test_hyps.tsv --out lm_work/analysis.txt
+```
+
+## What you get
+
+- `results/report.txt`: greedy, beam without LM, beam + word LM, beam + token LM on test;
+  substitutions / deletions / insertions; bootstrap intervals; WER per region.
+- `rescore/report.txt`: the same for n-gram rescoring, n-gram + neural rescoring, and the
+  n-best oracle.
+- `llm/report.txt`: validation comparison of every model and prompt variant, the test
+  result against greedy and against the rescored top hypothesis, and diagnostics per model:
+  repaired vs damaged words (text-only correctors are known to break words that were
+  already right) and the share of already-perfect clips broken, how often the LLM changed the
+  text, refusals and fallbacks, words it wrote that were in none of the hypotheses (and how
+  many were right), exact matches with the reference that no hypothesis had (a warning sign
+  of memorised test data: RegSpeech12 is public), and new words outside the training
+  vocabulary (possible standardisation).
+- `analysis.txt`: accuracy on in-vocabulary vs out-of-vocabulary reference words per system,
+  and how many output words are outside the training vocabulary, per region.
+- `test_hyps.tsv` in each folder: every clip's reference and each system's output.
+
+## Notes for the paper
+
+- Say what text each LM learned from and its size (`lm_info.json`, `nlm_info.json`).
+- The word n-gram does not forbid unseen words; it gives each a fixed penalty
+  (`--unk-score-offset`, default −10), so it pushes towards known words.
+- LLM correction: name each model, effort, prompt (saved in `llm/metrics.json`), number of
+  hypotheses shown, and that the test transcripts (text only) were sent to third-party
+  APIs. Report repaired/damaged words and the memorisation and standardisation
+  diagnostics next to the WER.
 - Regions come from the audio filenames (`test_<region>_NNNN.wav`).

@@ -61,15 +61,94 @@ def make_unit_splitter(labels: Sequence[str]) -> Callable[[str], List[str]]:
     return split
 
 
+WORD_SEP = "|"  # word boundary in token-level LMs and the lexicon-free decoder
+
+
+def token_line(text: str, split_units: Callable[[str], List[str]]) -> str:
+    """'আমি যাব' -> 'আ ম ি | য া ব': model units, WORD_SEP between words."""
+    return " ".join(WORD_SEP if u == " " else u for u in split_units(text))
+
+
+def edit_ops(a: Sequence, b: Sequence) -> Tuple[int, int, int]:
+    """(substitutions, deletions, insertions) turning reference a into hypothesis b.
+
+    Same total cost as edit_distance; among equal-cost alignments it prefers
+    substitutions, then deletions.
+    """
+    m = len(b)
+    prev = [(j, 0, 0, j) for j in range(m + 1)]  # (cost, subs, dels, ins)
+    for i in range(1, len(a) + 1):
+        cur = [(i, 0, i, 0)] + [None] * m
+        for j in range(1, m + 1):
+            same = a[i - 1] == b[j - 1]
+            c, s, d, ins = prev[j - 1]
+            best = (c + (not same), s + (not same), d, ins)
+            c, s, d, ins = prev[j]
+            if c + 1 < best[0]:
+                best = (c + 1, s, d + 1, ins)
+            c, s, d, ins = cur[j - 1]
+            if c + 1 < best[0]:
+                best = (c + 1, s, d, ins + 1)
+            cur[j] = best
+        prev = cur
+    _, s, d, ins = prev[m]
+    return s, d, ins
+
+
+def align(ref: list[str], hyp: list[str]) -> list[tuple[str | None, str | None]]:
+    """Minimum-edit alignment as (ref word or None, hyp word or None) pairs."""
+    n, m = len(ref), len(hyp)
+    d = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n + 1):
+        d[i][0] = i
+    for j in range(m + 1):
+        d[0][j] = j
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            d[i][j] = min(d[i - 1][j - 1] + (ref[i - 1] != hyp[j - 1]), d[i - 1][j] + 1, d[i][j - 1] + 1)
+    pairs, i, j = [], n, m
+    while i or j:
+        if i and j and d[i][j] == d[i - 1][j - 1] + (ref[i - 1] != hyp[j - 1]):
+            pairs.append((ref[i - 1], hyp[j - 1]))
+            i, j = i - 1, j - 1
+        elif i and d[i][j] == d[i - 1][j] + 1:
+            pairs.append((ref[i - 1], None))
+            i -= 1
+        else:
+            pairs.append((None, hyp[j - 1]))
+            j -= 1
+    return pairs[::-1]
+
+
+def correct_ref_words(ref: list[str], hyp: list[str]) -> list[bool]:
+    """For each reference word: did the hypothesis get it right (aligned to an equal word)?"""
+    return [r == h for r, h in align(ref, hyp) if r is not None]
+
+
+def repair_damage(ref: str, base: str, new: str) -> Tuple[int, int]:
+    """(repaired, damaged) reference words going from `base` to `new`.
+
+    Repaired: wrong in base, right in new. Damaged: right in base, wrong in new.
+    """
+    r = strict(ref).split()
+    b = correct_ref_words(r, strict(base).split())
+    n = correct_ref_words(r, strict(new).split())
+    return sum((not x) and y for x, y in zip(b, n)), sum(x and (not y) for x, y in zip(b, n))
+
+
 def utterance_errors(
     ref: str, hyp: str, split_units: Callable[[str], List[str]]
 ) -> Dict[str, int]:
     """Per-utterance error counts and reference lengths for every metric."""
     r, h = strict(ref), strict(hyp)
     rn, hn = no_punct(ref), no_punct(hyp)
+    s, d, i = edit_ops(r.split(), h.split())
     return {
-        "wer_e": edit_distance(r.split(), h.split()),
+        "wer_e": s + d + i,
         "wer_n": len(r.split()),
+        "sub_e": s,
+        "del_e": d,
+        "ins_e": i,
         "nwer_e": edit_distance(rn.split(), hn.split()),
         "nwer_n": len(rn.split()),
         "uer_e": edit_distance(split_units(r), split_units(h)),
@@ -88,6 +167,11 @@ def summarize(rows: List[Dict[str, int]]) -> Dict[str, float]:
         e = sum(r[f"{key}_e"] for r in rows)
         n = sum(r[f"{key}_n"] for r in rows)
         out[key] = 100.0 * e / max(n, 1)
+    # Word substitution / deletion / insertion rates; they add up to WER.
+    n = sum(r["wer_n"] for r in rows) or 1
+    for key in ("sub", "del", "ins"):
+        if rows and all(f"{key}_e" in r for r in rows):
+            out[key] = 100.0 * sum(r[f"{key}_e"] for r in rows) / n
     return out
 
 
