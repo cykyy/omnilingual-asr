@@ -20,7 +20,7 @@ llm_correct.py.
 
     python scripts/lm/decode_lm.py \
         --logits-dir lm_work/logits \
-        --lm lm_work/lm_word_raw_4/lm.4gram.bin lm_work/lm_token_raw_8/lm.8gram.bin \
+        --lm lm_work/lm_word_raw_4/lm.4gram.bin lm_work/lm_token_raw_6/lm.6gram.bin \
         --out-dir lm_work/results
 
 Outputs in --out-dir: tuning_grid.csv, test_hyps.tsv, metrics.json, report.txt,
@@ -105,8 +105,10 @@ class TokenDecoder:
         self.tokens = [BLANK if l == "" else WORD_SEP if l == " " else l for l in labels]
         self.dec = ctc_decoder(
             lexicon=None, tokens=self.tokens, lm=str(lm_path) if lm_path else None,
-            nbest=nbest, beam_size=beam_width, lm_weight=alpha, word_score=beta,
-            unk_score=unk_offset, sil_score=0.0, blank_token=BLANK, sil_token=WORD_SEP,
+            # Lexicon-free mode has no word-insertion score; the LM charges every letter while
+            # blanks are free, so the bonus goes on the word boundary (sil_score) instead.
+            nbest=nbest, beam_size=beam_width, lm_weight=alpha, word_score=0.0,
+            unk_score=unk_offset, sil_score=beta, blank_token=BLANK, sil_token=WORD_SEP,
             log_add=False,
         )
         self.nbest_size = nbest
@@ -184,10 +186,10 @@ def main() -> None:
                    help="word-LM weights to try")
     p.add_argument("--betas", type=float, nargs="+", default=[-1.0, 0.0, 1.0, 2.0, 3.0],
                    help="word-LM word bonuses to try")
-    p.add_argument("--token-alphas", type=float, nargs="+", default=[0.25, 0.5, 1.0, 1.5, 2.0],
-                   help="token-LM weights to try")
-    p.add_argument("--token-betas", type=float, nargs="+", default=[-1.0, 0.0, 1.0, 2.0],
-                   help="token-LM word-boundary bonuses to try")
+    p.add_argument("--token-alphas", type=float, nargs="+", default=[0.05, 0.1, 0.2, 0.3, 0.5],
+                   help="token-LM weights to try (small: the LM scores every letter)")
+    p.add_argument("--token-betas", type=float, nargs="+", default=[0.0, 1.0],
+                   help="token-LM bonuses per word boundary to try. The lexicon-free decoder has no\n                   per-letter bonus, so a letter LM in the first pass tends to delete; its main use\n                   is as a rescoring feature (rescore_nbest.py)")
     p.add_argument("--tune-metric", choices=[k for k, _ in METRICS], default="wer")
     p.add_argument("--beam-width", type=int, default=64)
     p.add_argument("--unk-score-offset", type=float, default=-10.0)
@@ -239,8 +241,15 @@ def main() -> None:
     test = load_split(args.logits_dir, args.test_split)
     idx = list(range(len(test["ids"])))
     k = max(1, args.nbest)
-    systems = {"beam, no LM": decode_all(
-        make_decoder("word", labels, None, 0, 0, 0, args.beam_width), test["logits"], idx, args.workers)}
+    all_tune = list(range(len(tune["ids"])))
+    # Beam search without an LM: a row of its own, and (with --nbest) open-vocabulary
+    # candidates for the rescorer, since the word LM's beams lean towards known words.
+    nolm = make_decoder("word", labels, None, 0, 0, 0, args.beam_width)
+    systems = {"beam, no LM": decode_all(nolm, test["logits"], idx, args.workers, k)}
+    if args.nbest:
+        write_nbest(args.out_dir / f"nbest_nolm_{args.test_split}.jsonl", test, systems["beam, no LM"])
+        write_nbest(args.out_dir / f"nbest_nolm_{args.tune_split}.jsonl", tune,
+                    decode_all(nolm, tune["logits"], all_tune, args.workers, k))
     for kind, (_, lm, a, b) in best.items():
         dec = make_decoder(kind, labels, lm, a, b, args.unk_score_offset, args.beam_width, k)
         test_nbest = decode_all(dec, test["logits"], idx, args.workers, k)
@@ -248,7 +257,6 @@ def main() -> None:
         if args.nbest:
             write_nbest(args.out_dir / f"nbest_{kind}_{args.test_split}.jsonl", test, test_nbest)
             # The full validation split, for tuning the rescorer and LLM correction.
-            all_tune = list(range(len(tune["ids"])))
             write_nbest(args.out_dir / f"nbest_{kind}_{args.tune_split}.jsonl", tune,
                         decode_all(dec, tune["logits"], all_tune, args.workers, k))
 

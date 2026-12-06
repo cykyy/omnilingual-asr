@@ -18,7 +18,7 @@ reported: n-grams only, and n-grams + neural LM.
     python scripts/lm/rescore_nbest.py \
         --logits-dir lm_work/logits --nbest-dir lm_work/results \
         --word-lm lm_work/lm_word_raw_4/lm.4gram.bin \
-        --token-lm lm_work/lm_token_raw_8/lm.8gram.bin \
+        --token-lm lm_work/lm_token_raw_6/lm.6gram.bin \
         --nlm lm_work/nlm --out-dir lm_work/rescore
 
 Outputs in --out-dir: report.txt, metrics.json, test_hyps.tsv, and
@@ -237,7 +237,8 @@ def main() -> None:
     refs = [c["ref"] for c in test]
     systems = {"greedy (thesis setup)": [c["greedy"] for c in test]}
     for kind in sorted(test[0]["first_pass"]):
-        systems[f"first pass: {kind} LM"] = [c["first_pass"][kind] for c in test]
+        label = "first pass: beam, no LM" if kind == "nolm" else f"first pass: {kind} LM"
+        systems[label] = [c["first_pass"][kind] for c in test]
     final_w = None
     for name, d in chosen.items():
         w = np.array([d["weights"][f] for f in FEATURES])

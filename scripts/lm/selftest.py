@@ -118,7 +118,7 @@ def main() -> None:
              "--lm", str(lm_dir / "lm.arpa"), str(tok_dir / "lm.arpa"),
              "--out-dir", str(tmp / "results"),
              "--alphas", "0", "0.5", "1.0", "--betas", "0", "1.0",
-             "--token-alphas", "0.5", "1.0", "2.0", "--token-betas", "0", "1.0",
+             "--token-alphas", "0.1", "0.3", "0.6", "--token-betas", "0", "2.0",
              "--tune-limit", "0", "--beam-width", "32", "--nbest", "8", "--workers", "2"],
             check=True,
         )
@@ -129,7 +129,7 @@ def main() -> None:
             "word LM beats greedy": wer["beam + word LM"] < greedy_wer,
             "token LM beats greedy": wer["beam + token LM"] < greedy_wer,
         }
-        for kind in ("word", "token"):
+        for kind in ("word", "token", "nolm"):
             for split in ("valid", "test"):
                 f = tmp / "results" / f"nbest_{kind}_{split}.jsonl"
                 rows = [json.loads(l) for l in f.read_text(encoding="utf-8").splitlines()]

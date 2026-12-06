@@ -11,7 +11,8 @@
 #
 # Steps, in order: env setup data eval_baseline eval_released train eval_new
 # epochs lm pack. Each writes its own log to rerun_artifacts/<step>.log.
-# `llm` (paid LLM API step) runs only when named: bash scripts/rerun/rerun.sh llm
+# `llm` (paid LLM API step) and `lm_rescore` (re-run the neural LM and rescoring on an
+# earlier lm step's saved outputs) run only when named.
 
 set -euo pipefail
 
@@ -158,23 +159,34 @@ step_lm() {
     # Language-model decoding of the released model (scripts/lm/README.md). Every LM
     # learns from training transcripts only; every setting is chosen on validation;
     # the test split is decoded once per system.
+    # LM_SMOKE=1: a quick end-to-end check on 60 clips per split with a tiny grid, to catch
+    # errors on real data before the full run. Its numbers mean nothing.
+    local limit=() word_orders=(3 4 5) token_orders=(4 5 6) nlm_args=() grid=() o
+    if [[ "${LM_SMOKE:-0}" == "1" ]]; then
+        limit=(--limit 60); word_orders=(4); token_orders=(6); nlm_args=(--epochs 1)
+        grid=(--tune-limit 30 --alphas 0.5 --betas 1 --token-alphas 0.1 0.3 0.6 --token-betas 0 2 4)
+    fi
+    note "lm: dump logits"
     python scripts/lm/dump_logits.py --model-card released_300m --splits valid test \
-        --out-dir "$LM_DIR/logits"
-    local o
-    for o in 3 4 5; do
+        --out-dir "$LM_DIR/logits" "${limit[@]}"
+    note "lm: build n-grams"
+    for o in "${word_orders[@]}"; do
         python scripts/lm/build_lm.py --text "$TRAIN_TXT" --order "$o" --mode raw \
             --out-dir "$LM_DIR/lm_word_raw_$o" --kenlm-bin "$KENLM_BIN"
     done
-    for o in 6 8 10; do
+    for o in "${token_orders[@]}"; do
         python scripts/lm/build_lm.py --text "$TRAIN_TXT" --unit token --order "$o" --mode raw \
             --labels "$LM_DIR/logits/labels.json" --out-dir "$LM_DIR/lm_token_raw_$o" --kenlm-bin "$KENLM_BIN"
     done
+    note "lm: neural LM"
     python scripts/lm/nlm.py --train-text "$TRAIN_TXT" --valid-text "$VALID_TXT" \
-        --labels "$LM_DIR/logits/labels.json" --out-dir "$LM_DIR/nlm"
+        --labels "$LM_DIR/logits/labels.json" --out-dir "$LM_DIR/nlm" "${nlm_args[@]}"
+    note "lm: decode"
     python scripts/lm/decode_lm.py --logits-dir "$LM_DIR/logits" \
         --lm "$LM_DIR"/lm_word_raw_*/lm.*gram.bin "$LM_DIR"/lm_token_raw_*/lm.*gram.bin \
-        --out-dir "$LM_DIR/results"
+        --out-dir "$LM_DIR/results" "${grid[@]}"
     # Rescoring uses the word and token LM that decode_lm.py chose on validation.
+    note "lm: rescore"
     local chosen="$LM_DIR/results/metrics.json"
     python scripts/lm/rescore_nbest.py --logits-dir "$LM_DIR/logits" --nbest-dir "$LM_DIR/results" \
         --word-lm "$(python -c "import json;print(json.load(open('$chosen'))['chosen']['word']['lm'])")" \
@@ -182,6 +194,36 @@ step_lm() {
         --nlm "$LM_DIR/nlm" --out-dir "$LM_DIR/rescore"
     python scripts/lm/analyze.py --train-text "$TRAIN_TXT" \
         --hyps "$LM_DIR/results/test_hyps.tsv" "$LM_DIR/rescore/test_hyps.tsv" --out "$LM_DIR/analysis.txt"
+    note "lm: done"
+}
+
+step_lm_rescore() {
+    # Re-run only the neural LM and the rescoring, reusing the saved model scores
+    # ($LM_DIR/logits) and n-best lists ($LM_DIR/results) of an earlier `lm` step. The
+    # n-gram files are rebuilt (seconds) because they are not kept between runs.
+    # NLM_EPOCHS (default 60) caps training; it stops early once validation stops improving.
+    local chosen="$LM_DIR/results/metrics.json" kind dir order unit
+    [[ -f "$chosen" && -f "$LM_DIR/logits/labels.json" ]] || { echo "Need $chosen and $LM_DIR/logits from an earlier lm step" >&2; exit 1; }
+    note "lm_rescore: rebuild the chosen n-grams"
+    for kind in word token; do
+        dir=$(dirname "$(python -c "import json;print(json.load(open('$chosen'))['chosen']['$kind']['lm'])")")
+        order=$(basename "$dir" | grep -o '[0-9]*$')
+        unit=(); [[ "$kind" == token ]] && unit=(--unit token --labels "$LM_DIR/logits/labels.json")
+        python scripts/lm/build_lm.py --text "$TRAIN_TXT" --order "$order" --mode raw "${unit[@]}" \
+            --out-dir "$dir" --kenlm-bin "$KENLM_BIN"
+    done
+    note "lm_rescore: neural LM"
+    rm -rf "$LM_DIR/nlm"
+    python scripts/lm/nlm.py --train-text "$TRAIN_TXT" --valid-text "$VALID_TXT" \
+        --labels "$LM_DIR/logits/labels.json" --out-dir "$LM_DIR/nlm" --epochs "${NLM_EPOCHS:-60}"
+    note "lm_rescore: rescore"
+    python scripts/lm/rescore_nbest.py --logits-dir "$LM_DIR/logits" --nbest-dir "$LM_DIR/results" \
+        --word-lm "$(python -c "import json;print(json.load(open('$chosen'))['chosen']['word']['lm'])")" \
+        --token-lm "$(python -c "import json;print(json.load(open('$chosen'))['chosen']['token']['lm'])")" \
+        --nlm "$LM_DIR/nlm" --out-dir "$LM_DIR/rescore"
+    python scripts/lm/analyze.py --train-text "$TRAIN_TXT" \
+        --hyps "$LM_DIR/results/test_hyps.tsv" "$LM_DIR/rescore/test_hyps.tsv" --out "$LM_DIR/analysis.txt"
+    note "lm_rescore: done"
 }
 
 step_llm() {
@@ -218,7 +260,7 @@ STEPS=("$@")
 
 for s in "${STEPS[@]}"; do
     if ! declare -F "step_$s" >/dev/null; then
-        echo "Unknown step '$s'. Steps: ${ALL[*]} llm" >&2
+        echo "Unknown step '$s'. Steps: ${ALL[*]} lm_rescore llm" >&2
         exit 1
     fi
     note "step $s: start"

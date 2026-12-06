@@ -40,6 +40,16 @@ in three tiers. Nothing in the model or its training changes; the audio model ru
 On the AWS / rented-GPU route, `scripts/rerun/rerun.sh` runs steps 1–5 and 7 as its `lm`
 step (after `env setup data eval_released`), and step 6 as its separate `llm` step.
 
+- `LM_SMOKE=1 bash scripts/rerun/rerun.sh lm` runs the whole pipeline on 60 clips per split
+  with a tiny grid (about 2 minutes after setup), to catch errors on real data before the
+  full run. Its numbers mean nothing.
+- `bash scripts/rerun/rerun.sh lm_rescore` re-runs only the neural LM and the rescoring on
+  an earlier `lm` step's saved scores and n-best lists (`NLM_EPOCHS`, default 60, with early
+  stopping), without repeating the decoding grid.
+- Rescoring pools the n-best lists of beam search without an LM, with the word LM and with
+  the token LM. The lexicon-free decoder has no per-letter bonus, so the token LM in the
+  first pass tends to delete words; it is most useful as a rescoring feature.
+
 ## Install
 
 ```bash
@@ -83,10 +93,11 @@ python scripts/lm/build_lm.py --text dataset/regspeech12/data_manifest/train.wrd
 ```
 
 ```bash
-python scripts/lm/build_lm.py --text dataset/regspeech12/data_manifest/train.wrd --unit token --labels lm_work/logits/labels.json --order 8 --out-dir lm_work/lm_token_raw_8 --kenlm-bin ~/kenlm/build/bin
+python scripts/lm/build_lm.py --text dataset/regspeech12/data_manifest/train.wrd --unit token --labels lm_work/logits/labels.json --order 6 --out-dir lm_work/lm_token_raw_6 --kenlm-bin ~/kenlm/build/bin
 ```
 
-`rerun.sh` builds word orders 3, 4, 5 and token orders 6, 8, 10.
+`rerun.sh` builds word orders 3, 4, 5 and token orders 4, 5, 6. KenLM and the decoders
+that load it are built for at most 6-grams; longer context comes from the neural LM.
 
 **3. Train the neural LM:**
 
@@ -107,7 +118,7 @@ decodes test once per kind and saves the top 16 hypotheses of each clip (`nbest_
 (see `lm_work/results/metrics.json` → `chosen`):
 
 ```bash
-python scripts/lm/rescore_nbest.py --logits-dir lm_work/logits --nbest-dir lm_work/results --word-lm lm_work/lm_word_raw_4/lm.4gram.bin --token-lm lm_work/lm_token_raw_8/lm.8gram.bin --nlm lm_work/nlm --out-dir lm_work/rescore
+python scripts/lm/rescore_nbest.py --logits-dir lm_work/logits --nbest-dir lm_work/results --word-lm lm_work/lm_word_raw_4/lm.4gram.bin --token-lm lm_work/lm_token_raw_6/lm.6gram.bin --nlm lm_work/nlm --out-dir lm_work/rescore
 ```
 
 **6. LLM correction (optional, paid).** Look at a prompt first, without calling the API:

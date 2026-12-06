@@ -11,8 +11,8 @@ Two kinds of LM:
 * --unit token: an n-gram over the model's own output units (letters and
   signs), with "|" between words. Used by the lexicon-free flashlight decoder,
   so it scores unseen words letter by letter. Needs --labels (labels.json from
-  dump_logits.py) to split text the same way the model does. Use a higher
-  order (6-10) than for words.
+  dump_logits.py) to split text the same way the model does. KenLM, pyctcdecode
+  and flashlight are built for at most 6-grams, so use orders 4-6.
 
     python scripts/lm/build_lm.py \
         --text dataset/regspeech12/data_manifest/train.wrd \
@@ -21,7 +21,7 @@ Two kinds of LM:
     python scripts/lm/build_lm.py \
         --text dataset/regspeech12/data_manifest/train.wrd \
         --unit token --labels lm_work/logits/labels.json \
-        --order 8 --mode raw --out-dir lm_work/lm_token_raw_8
+        --order 6 --mode raw --out-dir lm_work/lm_token_raw_6
 
     # Extra dialect text (e.g. Vashantor, Kothon), if the licence allows and it is
     # checked against the test transcripts first:
@@ -75,6 +75,8 @@ def main() -> None:
     p.add_argument("--memory", default="20%", help="lmplz -S value")
     args = p.parse_args()
 
+    if args.order > 6:
+        raise SystemExit("KenLM (and the decoders that load it) is built for at most 6-grams; use --order 6 or lower.")
     for t in args.text:
         if any(s in t.name for s in ("valid", "test", "dev")):
             raise SystemExit(f"Refusing {t}: LM text must not come from valid or test.")
