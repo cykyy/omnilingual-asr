@@ -66,7 +66,7 @@ trainer:
 # ============================================================================
 regime:
   num_steps: 10_000            # 13.6 epochs over 80hr data (measured)
-  score_metric: "wer"          # Track WER for best checkpoint (bug fixed)
+  score_metric: "wer"          # Validation WER is logged; the final checkpoint is reported
   publish_metrics_every_n_steps: 100
   validate_after_n_steps: 500  # Start validation after warmup
   validate_every_n_steps: 1000 # Validate every ~1.4 epochs

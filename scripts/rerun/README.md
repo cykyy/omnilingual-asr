@@ -118,7 +118,7 @@ for the fixes in commit `241dffb`. Test split, 2,132 clips, strict scoring.
 | Zero-shot base model | 97.93% WER, 81.74% UER | 97.95% WER, 81.74% UER |
 | Released Hugging Face model | 72.97% WER, 35.44% UER | 72.97% WER, 35.46% UER |
 
-Both match to within 0.02 points, the expected effect of different GPU hardware.
+Both match to within 0.02 points, likely due to small numerical differences between machines.
 
 **New training runs** (same config as the thesis, 10,000 steps):
 
@@ -134,5 +134,5 @@ Both match to within 0.02 points, the expected effect of different GPU hardware.
 - The released model's 72.97% sits 0.47 points below the re-run mean. Even seed 2 gives
   73.46%, because of run-to-run variation (data order,
   GPU arithmetic and hardware all differ between runs).
-- Character-level error (UER) matches the thesis closely: 35.56% vs 35.44%.
+- Character-level error (UER) is slightly higher than the thesis: 35.56% vs 35.44%.
 - The L4 runs took about 6.7 h, close to the thesis's ~6.4 h.
