@@ -8,9 +8,16 @@ never sent. Several LLMs can be compared under the same protocol.
 Protocol (same rule as every other step: choose on validation, test once):
 
 1. Every model x prompt variant is scored on the same --tune-limit validation
-   clips. Variants: zero-shot, and few-shot with --shots examples from the same
-   region. Examples always come from the validation split, never from test, and
-   never include the clip being corrected.
+   clips and chosen by --tune-metric (default: WER without punctuation and
+   without the "<>" marker, so copying transcription conventions from the
+   examples cannot decide the choice). Variants: zero-shot, and few-shot with
+   --shots examples.
+   * The examples are drawn once, from validation clips outside the tuning
+     sample, and are the same for every validation and test clip (one set per
+     region; one set for all clips with --no-region). So validation measures
+     exactly the prompt that test uses.
+   * The tuning sample leaves out the clips used in earlier smoke tests
+     (--exclude-smoke: the first N clips of the seed-0 sample).
 2. The best model x variant is run once on the whole test split. With
    --test-all-models, every model also runs on test with its own best variant
    (each still chosen on validation), so models can be compared on test.
@@ -19,20 +26,23 @@ Protocol (same rule as every other step: choose on validation, test once):
    hypothesis falls back to the top hypothesis. How often this happened is
    reported.
 
-Diagnostics written to the report, per system:
-* repaired / damaged reference words compared with the rescored top hypothesis
-  (text-only correctors are known to break words that were already right), and
-  the share of already-perfect clips that the LLM broke;
-* words the LLM wrote that appear in none of the shown hypotheses ("new words"),
-  how many of them are in the reference, and how many are outside the training
-  vocabulary (possible standardisation towards standard Bangla);
-* clips where the output matches the reference exactly although no shown
-  hypothesis did (a sign of memorised test data: RegSpeech12 is public).
+Diagnostics written to the report, per system (validation and test):
+* the change in word errors against the rescored top hypothesis split exactly
+  into repaired words, damaged words and the change in inserted words
+  (arXiv 2610.30385), and the share of clips that got better / worse;
+* words the LLM wrote that appear in none of the shown hypotheses ("new words"):
+  how many are only "<>" or punctuation, how many are in the reference, and how
+  many are outside the training vocabulary;
+* memorisation check: words that are in the reference but in no shown
+  hypothesis and not in the training text, per 1,000 reference words. A model
+  that memorised the public test set would find many more of these on test
+  than on validation.
 
 Models are given as provider:model with --models:
 * anthropic:<model>  Claude API (ANTHROPIC_API_KEY or `ant auth login`). Server-side
-  refusal fallbacks are on (beta "server-side-fallback-2026-07-01",
-  fallbacks="default"); each answer records which model served it.
+  refusal fallbacks (another model answering a refused request) are off, so
+  every answer comes from the named model; --fallbacks turns them on. Each
+  answer records which model served it.
 * bedrock:<model>    Claude in Amazon Bedrock (AWS credentials; --aws-region). No
   server-side fallbacks there: a refusal falls back to the top hypothesis.
 * openai:<model>     OpenAI Responses API (OPENAI_API_KEY).
@@ -66,8 +76,9 @@ from lm_metrics import (  # noqa: E402
     METRICS,
     format_table,
     make_unit_splitter,
+    no_punct,
     paired_bootstrap,
-    repair_damage,
+    repair_damage_insert,
     strict,
     summarize,
     utterance_errors,
@@ -134,23 +145,30 @@ def examples_text(examples: list[dict], n: int) -> str:
     return "\n\n".join(parts)
 
 
-def pick_examples(pool: dict[str, list[dict]], region: str, k: int, exclude_id: str, seed: int) -> list[dict]:
-    """k validation clips of the same region (fixed per region, so the prompt prefix caches)."""
-    if NO_REGION:  # one fixed random set from all regions, the same for every clip
-        cands = [c for r in sorted(pool) for c in pool[r] if c["id"] != exclude_id]
-        rng = random.Random(f"{seed}-all")
-    else:
-        cands = [c for c in pool.get(region, []) if c["id"] != exclude_id]
-        rng = random.Random(f"{seed}-{region}")
-    chosen = rng.sample(cands, min(k + 1, len(cands)))
-    return [c for c in chosen if c["id"] != exclude_id][:k]
+def example_key(clip: dict) -> str:
+    return "all" if NO_REGION else clip["region"]
 
 
-def build_prompt(clip: dict, shots: int, pool, args) -> tuple[list[str], str]:
+def fixed_examples(candidates: list[dict], k: int, seed: int) -> dict[str, list[dict]]:
+    """Draw the few-shot examples once: one set per region (or one set for all clips with
+    --no-region). `candidates` must exclude the tuning sample, so no clip is ever its own
+    example and validation and test see exactly the same prompt."""
+    groups: dict[str, list[dict]] = collections.defaultdict(list)
+    for c in sorted(candidates, key=lambda c: c["id"]):
+        groups[example_key(c)].append(c)
+    out = {}
+    for key, cs in sorted(groups.items()):
+        if len(cs) < k:
+            raise SystemExit(f"Only {len(cs)} example candidates for '{key}', need {k}; lower --tune-limit or --shots.")
+        out[key] = random.Random(f"{seed}-examples-{key}").sample(cs, k)
+    return out
+
+
+def build_prompt(clip: dict, shots: int, examples: dict[str, list[dict]], args) -> tuple[list[str], str]:
     """(system text blocks, user text). The system blocks are the cacheable prefix."""
     system = [system_prompt()]
     if shots:
-        system.append(examples_text(pick_examples(pool, clip["region"], shots, clip["id"], args.seed), args.show))
+        system.append(examples_text(examples[example_key(clip)][:shots], args.show))
     return system, candidates_block(clip, args.show)
 
 
@@ -166,6 +184,7 @@ class Caller:
         except Exception as e:  # e.g. no API key in the environment
             raise SystemExit(f"Cannot set up {spec}: {type(e).__name__}: {e}")
         self.effort = args.effort
+        self.fallbacks = args.fallbacks
 
     def _make_client(self, args) -> None:
         if self.provider == "anthropic":
@@ -201,7 +220,7 @@ class Caller:
         common = dict(model=self.model, max_tokens=16000, system=blocks,
                       messages=[{"role": "user", "content": user}],
                       output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": SCHEMA}})
-        if self.provider == "anthropic":
+        if self.provider == "anthropic" and self.fallbacks:
             resp = self.client.beta.messages.create(
                 betas=["server-side-fallback-2026-07-01"], fallbacks="default", **common)
         else:
@@ -308,7 +327,7 @@ class Store:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def run_system(clips, split, system: dict, pool, store, args) -> list[dict]:
+def run_system(clips, split, system: dict, examples, store, args) -> list[dict]:
     caller, shots, name = system["caller"], system["shots"], system["name"]
     todo = [c for c in clips if not store.done((name, split, c["id"]))]
     if todo:
@@ -316,9 +335,9 @@ def run_system(clips, split, system: dict, pool, store, args) -> list[dict]:
 
     def work(c):
         key = (name, split, c["id"])
-        sys_blocks, user = build_prompt(c, shots, pool, args)
+        sys_blocks, user = build_prompt(c, shots, examples, args)
         try:
-            raw = caller(sys_blocks, user, c, cache_key=f"ger-{shots}-" + ("all" if NO_REGION else c["region"]))
+            raw = caller(sys_blocks, user, c, cache_key=f"ger-{shots}-{example_key(c)}")
         except Exception as e:
             if is_fatal(e):  # bad key, no access, unknown model: every call would fail the same way
                 raise FatalAPIError(f"{name}: {type(e).__name__}: {e}") from e
@@ -357,28 +376,33 @@ def usage_cost(records: list[dict], price: dict | None) -> dict:
 
 
 def diagnostics(results, show: int, train_vocab: set[str] | None) -> dict:
-    new_words = new_in_ref = new_oov = exact_beyond = changed = 0
-    repaired = damaged = ref_words = perfect = perfect_broken = 0
+    changed = better = worse = 0
+    repaired = damaged = ins_delta = ref_words = 0
+    new_words = new_tag_punct = new_in_ref = new_oov = unexplained = 0
     for r in results:
         c, text = r["clip"], r["text"]
         shown, ref = c["hyps"][:show], strict(c["ref"])
         top = shown[0]
         changed += text != top
-        rep, dam = repair_damage(ref, top, text)
-        repaired, damaged, ref_words = repaired + rep, damaged + dam, ref_words + len(ref.split())
-        if top == ref:
-            perfect += 1
-            perfect_broken += text != ref
+        d = repair_damage_insert(ref, top, text)
+        repaired, damaged = repaired + d["repaired"], damaged + d["damaged"]
+        ins_delta += d["ins_new"] - d["ins_base"]
+        ref_words += len(ref.split())
+        better += d["errors_new"] < d["errors_base"]
+        worse += d["errors_new"] > d["errors_base"]
         seen = {w for h in shown for w in h.split()}
         ref_set = set(ref.split())
         for w in text.split():
-            if w not in seen:
-                new_words += 1
-                new_in_ref += w in ref_set
-                if train_vocab is not None:
-                    new_oov += w not in train_vocab
-        if text == ref and ref not in shown:
-            exact_beyond += 1
+            if w in seen:
+                continue
+            new_words += 1
+            new_tag_punct += no_punct(w) == ""
+            new_in_ref += w in ref_set
+            if train_vocab is not None:
+                new_oov += w not in train_vocab
+                # In the reference, in no shown hypothesis, never in the training text:
+                # hard to get right without having seen the reference.
+                unexplained += w in ref_set and w not in train_vocab and no_punct(w) != ""
     pct = lambda a, b: round(100.0 * a / b, 2) if b else None
     return {
         "clips": len(results), "changed_from_top_hypothesis": changed,
@@ -386,13 +410,24 @@ def diagnostics(results, show: int, train_vocab: set[str] | None) -> dict:
         "served_by": {str(k): v for k, v in collections.Counter(r["raw"].get("model") for r in results).items()},
         "repaired_words_pct_of_ref": pct(repaired, ref_words),
         "damaged_words_pct_of_ref": pct(damaged, ref_words),
-        "repaired_words": repaired, "damaged_words": damaged,
-        "perfect_top_hypothesis_clips": perfect,
-        "perfect_clips_broken_pct": pct(perfect_broken, perfect),
-        "new_words": new_words, "new_words_in_reference": new_in_ref,
+        "inserted_change_pct_of_ref": pct(ins_delta, ref_words),
+        "repaired_words": repaired, "damaged_words": damaged, "inserted_change": ins_delta,
+        "clips_better": better, "clips_worse": worse,
+        "new_words": new_words, "new_words_only_tag_or_punct": new_tag_punct,
+        "new_words_in_reference": new_in_ref,
         "new_words_not_in_train_vocab": new_oov if train_vocab is not None else None,
-        "exact_match_not_in_shown_hypotheses": exact_beyond,
+        "memorisation_check_per_1000_ref_words": (round(1000.0 * unexplained / ref_words, 2)
+                                                  if train_vocab is not None and ref_words else None),
     }
+
+
+def diag_line(name: str, d: dict) -> str:
+    return (f"{name[:58]:58s}{d['repaired_words_pct_of_ref']:9.2f}%{d['damaged_words_pct_of_ref']:9.2f}%"
+            f"{d['inserted_change_pct_of_ref']:+9.2f}%{d['clips_better']:8d}{d['clips_worse']:7d}")
+
+
+DIAG_HEAD = (f"{'vs rescored top hypothesis':58s}{'repaired':>10s}{'damaged':>10s}{'ins chg':>10s}"
+             f"{'better':>8s}{'worse':>7s}   (% of reference words; clips)")
 
 
 def main() -> None:
@@ -416,6 +451,14 @@ def main() -> None:
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--dry-run", action="store_true", help="print one prompt and stop")
+    p.add_argument("--tune-metric", choices=[k for k, _ in METRICS], default="nwer",
+                   help="metric used to choose between systems on validation (default: WER without "
+                        "punctuation and without the <> marker)")
+    p.add_argument("--exclude-smoke", type=int, default=50,
+                   help="leave out of the tuning sample the first N clips of the seed-0 sample, which "
+                        "earlier smoke tests used (0 = none)")
+    p.add_argument("--fallbacks", action="store_true",
+                   help="Claude API only: let another model answer if a request is refused (off by default)")
     p.add_argument("--no-region", action="store_true",
                    help="ablation: do not tell the LLM the region; few-shot examples from random regions")
     p.add_argument("--validation-only", action="store_true",
@@ -426,12 +469,21 @@ def main() -> None:
 
     tune = load_rescored(args.rescored_dir / f"rescored_{args.tune_split}.jsonl")
     test = load_rescored(args.rescored_dir / f"rescored_{args.test_split}.jsonl")
-    pool: dict[str, list[dict]] = collections.defaultdict(list)
-    for c in tune:  # examples come from the validation split only
-        pool[c["region"]].append(c)
+    # Tuning sample: validation clips minus those the earlier smoke tests used.
+    smoke = ({c["id"] for c in random.Random(0).sample(tune, min(args.exclude_smoke, len(tune)))}
+             if args.exclude_smoke else set())
+    available = [c for c in tune if c["id"] not in smoke]
+    if args.tune_limit and args.tune_limit < len(available):
+        tune_sel = random.Random(args.seed).sample(available, args.tune_limit)
+    else:
+        tune_sel = available
+    # Few-shot examples: other validation clips, outside the tuning sample, fixed for every clip.
+    in_tuning = {c["id"] for c in tune_sel}
+    examples = (fixed_examples([c for c in available if c["id"] not in in_tuning], args.shots, args.seed)
+                if args.shots else {})
 
     if args.dry_run:
-        sys_blocks, user = build_prompt(test[0], args.shots, pool, args)
+        sys_blocks, user = build_prompt(test[0], args.shots, examples, args)
         print("SYSTEM:\n" + "\n---\n".join(sys_blocks) + "\n\nUSER:\n" + user)
         return
 
@@ -448,35 +500,35 @@ def main() -> None:
         caller = Caller(spec, args)
         for shots in (0, args.shots):
             label = ("zero-shot" if shots == 0
-                     else f"{shots}-shot {'random regions' if NO_REGION else 'same region'}")
+                     else f"{shots}-shot fixed {'mixed-region' if NO_REGION else 'same-region'} examples")
             if NO_REGION:
                 label += ", no region given"
             systems.append({"name": f"{spec} | {label}", "spec": spec, "caller": caller, "shots": shots})
 
     # 1. Every model x variant on the same validation clips.
-    rng = random.Random(args.seed)
-    tune_sel = tune if not args.tune_limit or args.tune_limit >= len(tune) else rng.sample(tune, args.tune_limit)
     tuning = {"rescored top hypothesis": summarize([utterance_errors(c["ref"], c["hyps"][0], split_units)
                                                     for c in tune_sel])}
     tune_diag = {}
-    print(f"Comparing {len(systems)} systems on {len(tune_sel)} {args.tune_split} clips (effort {args.effort})")
+    print(f"Comparing {len(systems)} systems on {len(tune_sel)} {args.tune_split} clips "
+          f"({len(smoke)} smoke-test clips left out; effort {args.effort}; chosen by {args.tune_metric})")
     for s in systems:
-        res = run_system(tune_sel, args.tune_split, s, pool, store, args)
+        res = run_system(tune_sel, args.tune_split, s, examples, store, args)
         tuning[s["name"]] = summarize([utterance_errors(r["clip"]["ref"], r["text"], split_units) for r in res])
         tune_diag[s["name"]] = diagnostics(res, args.show, train_vocab)
-        print(f"  {s['name']}: WER {tuning[s['name']]['wer']:.2f}%")
+        print(f"  {s['name']}: WER {tuning[s['name']]['wer']:.2f}%, "
+              f"{args.tune_metric} {tuning[s['name']][args.tune_metric]:.2f}%")
     best_per_model = {}
     for s in systems:
-        if s["spec"] not in best_per_model or tuning[s["name"]]["wer"] < tuning[best_per_model[s["spec"]]["name"]]["wer"]:
+        key = args.tune_metric
+        if s["spec"] not in best_per_model or tuning[s["name"]][key] < tuning[best_per_model[s["spec"]]["name"]][key]:
             best_per_model[s["spec"]] = s
-    chosen = min(best_per_model.values(), key=lambda s: tuning[s["name"]]["wer"])
+    chosen = min(best_per_model.values(), key=lambda s: tuning[s["name"]][args.tune_metric])
     print(f"Chosen on {args.tune_split}: {chosen['name']}")
     if args.validation_only:
         print("\n" + format_table(tuning))
+        print("\n" + DIAG_HEAD)
         for s in systems:
-            d = tune_diag[s["name"]]
-            print(f"  {s['name']}: status {d['status']}, repaired {d['repaired_words_pct_of_ref']}%, "
-                  f"damaged {d['damaged_words_pct_of_ref']}%")
+            print(diag_line(s["name"], tune_diag[s["name"]]) + f"   status {tune_diag[s['name']]['status']}")
         for spec in best_per_model:
             recs = [r for (name, split, _), r in store.data.items()
                     if name.startswith(spec + " |") and split == args.tune_split]
@@ -494,7 +546,7 @@ def main() -> None:
     }
     outputs, test_diag = {}, {}
     for s in test_systems:
-        res = run_system(test, args.test_split, s, pool, store, args)
+        res = run_system(test, args.test_split, s, examples, store, args)
         outputs[s["name"]] = res
         rows[f"LLM: {s['name']}"] = [utterance_errors(r, x["text"], split_units) for r, x in zip(refs, res)]
         test_diag[s["name"]] = diagnostics(res, args.show, train_vocab)
@@ -521,11 +573,17 @@ def main() -> None:
                               + [outputs[n][i]["text"] for n in names]
                               + [first["status"], str(first["raw"].get("model"))]) + "\n")
 
-    report = [f"Systems compared on {len(tune_sel)} {args.tune_split} clips (effort {args.effort}, "
-              f"{args.show} hypotheses shown); chosen: {chosen['name']}", "", format_table(tuning), "",
-              f"{'repaired / damaged words vs rescored top (validation)':58s}{'repaired':>10s}{'damaged':>10s}"]
+    report = [f"Systems compared on {len(tune_sel)} {args.tune_split} clips ({len(smoke)} smoke-test clips "
+              f"left out; effort {args.effort}; {args.show} hypotheses shown; chosen by {args.tune_metric}): "
+              f"{chosen['name']}", "", format_table(tuning), "", "Validation:", DIAG_HEAD]
     for n, d in tune_diag.items():
-        report.append(f"{n[:58]:58s}{d['repaired_words_pct_of_ref']:9.2f}%{d['damaged_words_pct_of_ref']:9.2f}%")
+        report.append(diag_line(n, d))
+    report += ["", "Test:", DIAG_HEAD] + [diag_line(n, d) for n, d in test_diag.items()]
+    report += ["", "Memorisation check (reference words in no shown hypothesis and not in the training text, "
+               "per 1,000 reference words; much higher on test than on validation would suggest memorisation):"]
+    for n, d in test_diag.items():
+        report.append(f"  {n}: validation {tune_diag[n]['memorisation_check_per_1000_ref_words']}, "
+                      f"test {d['memorisation_check_per_1000_ref_words']}")
     report += ["", f"Test split: {args.test_split}, {len(test)} clips", format_table(overall), "",
                f"{'system':34s}{'subs':>10s}{'dels':>10s}{'ins':>10s}   (% of reference words)"]
     for n, m in overall.items():
@@ -557,7 +615,11 @@ def main() -> None:
         "settings": {"models": args.models, "effort": args.effort, "shots": args.shots, "show": args.show,
                      "tune_clips": len(tune_sel), "chosen": chosen["name"],
                      "tested": [s["name"] for s in test_systems], "seed": args.seed,
-                     "system_prompt": system_prompt(), "no_region": NO_REGION},
+                     "system_prompt": system_prompt(), "no_region": NO_REGION,
+                     "tune_metric": args.tune_metric, "smoke_clips_left_out": len(smoke),
+                     "fallbacks": args.fallbacks,
+                     "examples": {k: [c["id"] for c in v] for k, v in examples.items()},
+                     "tuning_clip_ids": sorted(in_tuning)},
         "tuning": tuning, "tuning_diagnostics": tune_diag, "test": overall,
         "bootstrap_delta_vs_greedy": {n: {k: dict(zip(("mean", "lo", "hi"), v)) for k, v in d.items()}
                                       for n, d in deltas.items()},

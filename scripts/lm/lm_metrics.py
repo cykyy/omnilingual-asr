@@ -9,6 +9,7 @@ marks (M*), so they are kept.
 from __future__ import annotations
 
 import random
+import re
 import unicodedata
 from typing import Callable, Dict, List, Sequence, Tuple
 
@@ -25,6 +26,14 @@ def edit_distance(a: Sequence, b: Sequence) -> int:
 
 def strict(text: str) -> str:
     return " ".join(text.split())
+
+
+TAG = re.compile(r"^<[^<>]*>$")  # transcription markers such as "<>" in RegSpeech12
+
+
+def no_tags(text: str) -> str:
+    """Strict text without marker tokens like "<>" (punctuation kept)."""
+    return " ".join(w for w in text.split() if not TAG.match(w))
 
 
 def no_punct(text: str) -> str:
@@ -130,10 +139,28 @@ def repair_damage(ref: str, base: str, new: str) -> Tuple[int, int]:
 
     Repaired: wrong in base, right in new. Damaged: right in base, wrong in new.
     """
+    d = repair_damage_insert(ref, base, new)
+    return d["repaired"], d["damaged"]
+
+
+def repair_damage_insert(ref: str, base: str, new: str) -> Dict[str, int]:
+    """Splits the change in word errors from `base` to `new` into three parts.
+
+    Word errors = reference words not matched + inserted words (one alignment), so
+    errors(new) - errors(base) = damaged - repaired + (inserted_new - inserted_base)
+    exactly, as in the repair/damage analysis of arXiv 2610.30385.
+    """
     r = strict(ref).split()
-    b = correct_ref_words(r, strict(base).split())
-    n = correct_ref_words(r, strict(new).split())
-    return sum((not x) and y for x, y in zip(b, n)), sum(x and (not y) for x, y in zip(b, n))
+    out = {}
+    for tag, hyp in (("base", base), ("new", new)):
+        pairs = align(r, strict(hyp).split())
+        out[f"correct_{tag}"] = [a == b for a, b in pairs if a is not None]
+        out[f"ins_{tag}"] = sum(a is None for a, _ in pairs)
+    b, n = out["correct_base"], out["correct_new"]
+    rep = sum((not x) and y for x, y in zip(b, n))
+    dam = sum(x and (not y) for x, y in zip(b, n))
+    return {"repaired": rep, "damaged": dam, "ins_base": out["ins_base"], "ins_new": out["ins_new"],
+            "errors_base": b.count(False) + out["ins_base"], "errors_new": n.count(False) + out["ins_new"]}
 
 
 def utterance_errors(
@@ -143,9 +170,12 @@ def utterance_errors(
     r, h = strict(ref), strict(hyp)
     rn, hn = no_punct(ref), no_punct(hyp)
     s, d, i = edit_ops(r.split(), h.split())
+    rt, ht = no_tags(r), no_tags(h)
     return {
         "wer_e": s + d + i,
         "wer_n": len(r.split()),
+        "twer_e": edit_distance(rt.split(), ht.split()),
+        "twer_n": len(rt.split()),
         "sub_e": s,
         "del_e": d,
         "ins_e": i,
@@ -158,7 +188,8 @@ def utterance_errors(
     }
 
 
-METRICS = (("wer", "WER"), ("nwer", "WER (no punct)"), ("uer", "UER"), ("cer", "CER"))
+METRICS = (("wer", "WER"), ("twer", "WER (no <> tag)"), ("nwer", "WER (no punct)"),
+           ("uer", "UER"), ("cer", "CER"))
 
 
 def summarize(rows: List[Dict[str, int]]) -> Dict[str, float]:

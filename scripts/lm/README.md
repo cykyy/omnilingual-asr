@@ -136,16 +136,26 @@ with your AWS login (and `--aws-region`).
 python scripts/lm/llm_correct.py --rescored-dir lm_work/rescore --labels lm_work/logits/labels.json --train-text dataset/regspeech12/data_manifest/train.wrd --models anthropic:claude-opus-5-5 openai:gpt-6.2-astra --test-all-models --out-dir lm_work/llm
 ```
 
-For each model it compares zero-shot and 5-shot (same region) prompts on the same 300
-validation clips. With `--test-all-models` every model then runs on all 2,132 test clips
+For each model it compares zero-shot and 5-shot prompts on the same 300 validation clips
+and picks by `--tune-metric` (default `nwer`: WER without punctuation and without the `<>`
+marker, so copying transcription conventions from the examples cannot decide the choice).
+The tuning sample leaves out the 50 clips earlier smoke tests used (`--exclude-smoke 50`).
+The 5 examples are drawn once from other validation clips, outside the tuning sample, and
+are the same for every validation and test clip (one set per region, or one set for all with
+`--no-region`), so validation measures exactly the prompt test uses; their ids are saved in
+`metrics.json`. With `--test-all-models` every model then runs on all 2,132 test clips
 with its own best variant; without it, only the overall best runs on test. Reasoning
-effort is the same for every model (`--effort low` by default). Every answer is saved to
+effort is the same setting for every model (`--effort low` by default; it does not mean
+equal compute across vendors, so compare tokens and cost too). Claude's server-side refusal
+fallback is off unless `--fallbacks` is given, so every answer comes from the named model. Every answer is saved to
 `responses.jsonl` as it arrives, so a stopped run resumes without paying twice. The report
 prints each model's tokens and cost at its vendor's list price.
 
-Region ablation: `--no-region` hides the region from the LLM (no region line, and the
-few-shot examples come from one fixed random set across all regions). The region comes from
-each clip's file name, so results with the region are an upper bound; report both.
+Region: at real inference the region is unknown, so `--no-region` (no region line; one
+fixed set of mixed-region examples) is the realistic main setting. Without the flag the LLM
+is told the true region (from the file name) and gets same-region examples: an upper bound
+on what a dialect router could add. It mixes two things (the region line and same-region
+examples); say so when reporting it.
 
 Errors: a bad or missing API key, no access, or an unknown model stops the run at once and
 saves nothing for the failed calls. Any other failed call is saved as an error (that clip
@@ -169,13 +179,14 @@ python scripts/lm/analyze.py --train-text dataset/regspeech12/data_manifest/trai
 - `rescore/report.txt`: the same for n-gram rescoring, n-gram + neural rescoring, and the
   n-best oracle.
 - `llm/report.txt`: validation comparison of every model and prompt variant, the test
-  result against greedy and against the rescored top hypothesis, and diagnostics per model:
-  repaired vs damaged words (text-only correctors are known to break words that were
-  already right) and the share of already-perfect clips broken, how often the LLM changed the
-  text, refusals and fallbacks, words it wrote that were in none of the hypotheses (and how
-  many were right), exact matches with the reference that no hypothesis had (a warning sign
-  of memorised test data: RegSpeech12 is public), and new words outside the training
-  vocabulary (possible standardisation).
+  result against greedy and against the rescored top hypothesis, and diagnostics on
+  validation and test: the change in word errors split exactly into repaired words, damaged
+  words and the change in inserted words (text-only correctors are known to break words
+  that were already right), clips that got better or worse, how often the LLM changed the
+  text, refusals, words it wrote that were in none of the hypotheses (how many are only
+  `<>` or punctuation, how many are right, how many are outside the training vocabulary),
+  and a memorisation check: reference words in no hypothesis and not in the training text,
+  per 1,000 words, on validation vs test (RegSpeech12 is public).
 - `analysis.txt`: accuracy on in-vocabulary vs out-of-vocabulary reference words per system,
   and how many output words are outside the training vocabulary, per region.
 - `test_hyps.tsv` in each folder: every clip's reference and each system's output.

@@ -165,7 +165,8 @@ def main() -> None:
         llm_cmd = [sys.executable, str(HERE / "llm_correct.py"), "--rescored-dir", str(tmp / "rescore"),
                    "--labels", str(logits / "labels.json"), "--train-text", str(tmp / "train.wrd"),
                    "--models", "mock:model-a", "mock:model-b", "--test-all-models",
-                   "--tune-limit", "20", "--shots", "3", "--workers", "2", "--out-dir", str(tmp / "llm")]
+                   "--tune-limit", "20", "--shots", "3", "--exclude-smoke", "0", "--workers", "2",
+                   "--out-dir", str(tmp / "llm")]
         subprocess.run(llm_cmd, check=True)
         llm = json.loads((tmp / "llm/metrics.json").read_text())
         resc_wer = llm["test"]["rescored top hypothesis"]["wer"]
@@ -174,6 +175,8 @@ def main() -> None:
         checks["each mock model run on test"] = len(llm_rows) == 2
         checks["mock LLM equals rescored top"] = all(abs(m["wer"] - resc_wer) < 1e-9 for m in llm_rows.values())
         checks["mock LLM all answers parsed"] = all(d["status"] == {"ok": 60} for d in llm["diagnostics"].values())
+        checks["examples never come from the tuning clips"] = not (
+            {i for v in llm["settings"]["examples"].values() for i in v} & set(llm["settings"]["tuning_clip_ids"]))
         checks["no repairs or damage when nothing changes"] = all(
             d["repaired_words"] == 0 and d["damaged_words"] == 0 for d in llm["diagnostics"].values())
         smoke = subprocess.run(
