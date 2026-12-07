@@ -143,6 +143,14 @@ effort is the same for every model (`--effort low` by default). Every answer is 
 `responses.jsonl` as it arrives, so a stopped run resumes without paying twice. The report
 prints each model's tokens and cost at its vendor's list price.
 
+Region ablation: `--no-region` hides the region from the LLM (no region line, and the
+few-shot examples come from one fixed random set across all regions). The region comes from
+each clip's file name, so results with the region are an upper bound; report both.
+
+Errors: a bad or missing API key, no access, or an unknown model stops the run at once and
+saves nothing for the failed calls. Any other failed call is saved as an error (that clip
+falls back to the top hypothesis) and is called again on the next run.
+
 Smoke test first (a few cents): add `--tune-limit 10 --validation-only`. It runs every
 model and prompt variant on 10 validation clips, prints the WER, any errors or refusals,
 and the tokens and cost so far, and stops before test. Use a fresh `--out-dir` for it, so

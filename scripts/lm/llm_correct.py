@@ -78,7 +78,9 @@ DEFAULT_MODELS = ["anthropic:claude-opus-5-5", "openai:gpt-6.2-astra"]
 # Bedrock prices differ; the report labels the estimate accordingly.
 PRICES = {
     "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00},
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50},
     "gpt-6.2-astra": {"input": 8.00, "output": 40.00, "cache_read": 0.40, "cache_write": 10.00},
+    "gpt-6.2-sol": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50},
 }
 
 SYSTEM_PROMPT = """You correct the output of a speech recogniser for spontaneous Bangladeshi regional Bangla.
@@ -108,14 +110,25 @@ def load_rescored(path: Path) -> list[dict]:
     return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
+NO_REGION = False  # set by --no-region: no region line, examples from random regions
+
+
+def system_prompt() -> str:
+    if NO_REGION:
+        return SYSTEM_PROMPT.replace(", best first, and the region the speaker is from.", ", best first.")
+    return SYSTEM_PROMPT
+
+
 def candidates_block(clip: dict, n: int) -> str:
-    lines = [f"Region: {clip['region']}", "Candidates (best first):"]
+    lines = ([] if NO_REGION else [f"Region: {clip['region']}"]) + ["Candidates (best first):"]
     lines += [f"{i}. {h}" for i, h in enumerate(clip["hyps"][:n], 1)]
     return "\n".join(lines)
 
 
 def examples_text(examples: list[dict], n: int) -> str:
-    parts = ["Examples from other clips of this region, with the correct transcript:"]
+    head = ("Examples from other clips, with the correct transcript:" if NO_REGION
+            else "Examples from other clips of this region, with the correct transcript:")
+    parts = [head]
     for ex in examples:
         parts.append(candidates_block(ex, n) + f"\nCorrect transcript: {strict(ex['ref'])}")
     return "\n\n".join(parts)
@@ -123,15 +136,19 @@ def examples_text(examples: list[dict], n: int) -> str:
 
 def pick_examples(pool: dict[str, list[dict]], region: str, k: int, exclude_id: str, seed: int) -> list[dict]:
     """k validation clips of the same region (fixed per region, so the prompt prefix caches)."""
-    cands = [c for c in pool.get(region, []) if c["id"] != exclude_id]
-    rng = random.Random(f"{seed}-{region}")
+    if NO_REGION:  # one fixed random set from all regions, the same for every clip
+        cands = [c for r in sorted(pool) for c in pool[r] if c["id"] != exclude_id]
+        rng = random.Random(f"{seed}-all")
+    else:
+        cands = [c for c in pool.get(region, []) if c["id"] != exclude_id]
+        rng = random.Random(f"{seed}-{region}")
     chosen = rng.sample(cands, min(k + 1, len(cands)))
     return [c for c in chosen if c["id"] != exclude_id][:k]
 
 
 def build_prompt(clip: dict, shots: int, pool, args) -> tuple[list[str], str]:
     """(system text blocks, user text). The system blocks are the cacheable prefix."""
-    system = [SYSTEM_PROMPT]
+    system = [system_prompt()]
     if shots:
         system.append(examples_text(pick_examples(pool, clip["region"], shots, clip["id"], args.seed), args.show))
     return system, candidates_block(clip, args.show)
@@ -144,6 +161,13 @@ class Caller:
         self.spec = spec
         self.provider, _, self.model = spec.partition(":")
         self.price = PRICES.get(self.model.removeprefix("anthropic."))
+        try:
+            self._make_client(args)
+        except Exception as e:  # e.g. no API key in the environment
+            raise SystemExit(f"Cannot set up {spec}: {type(e).__name__}: {e}")
+        self.effort = args.effort
+
+    def _make_client(self, args) -> None:
         if self.provider == "anthropic":
             import anthropic
 
@@ -161,8 +185,7 @@ class Caller:
         elif self.provider == "mock":
             self.client = None
         else:
-            raise SystemExit(f"Unknown provider in '{spec}'; use anthropic:, bedrock:, openai: or mock:")
-        self.effort = args.effort
+            raise SystemExit(f"Unknown provider in '{self.spec}'; use anthropic:, bedrock:, openai: or mock:")
 
     def __call__(self, system: list[str], user: str, clip: dict, cache_key: str) -> dict:
         if self.provider == "mock":
@@ -245,6 +268,18 @@ def parse_answer(raw: dict, clip: dict) -> tuple[str, str]:
     return text, "ok"
 
 
+class FatalAPIError(Exception):
+    pass
+
+
+def is_fatal(e: Exception) -> bool:
+    """Errors that will repeat on every call: authentication, permission, unknown model."""
+    if getattr(e, "status_code", None) in (401, 403, 404):
+        return True
+    msg = str(e).lower()
+    return isinstance(e, TypeError) and ("api_key" in msg or "authentication" in msg or "auth_token" in msg)
+
+
 class Store:
     """responses.jsonl, one line per (system name, split, clip id); resumable."""
 
@@ -260,6 +295,11 @@ class Store:
     def get(self, key):
         return self.data.get(key)
 
+    def done(self, key) -> bool:
+        """Saved and usable. Clips saved with an error are called again on the next run."""
+        rec = self.data.get(key)
+        return rec is not None and not rec.get("error")
+
     def put(self, key, raw: dict) -> None:
         rec = {"system": key[0], "split": key[1], "id": key[2], **raw}
         with self.lock:
@@ -270,7 +310,7 @@ class Store:
 
 def run_system(clips, split, system: dict, pool, store, args) -> list[dict]:
     caller, shots, name = system["caller"], system["shots"], system["name"]
-    todo = [c for c in clips if store.get((name, split, c["id"])) is None]
+    todo = [c for c in clips if not store.done((name, split, c["id"]))]
     if todo:
         print(f"  {name} on {split}: {len(todo)} calls ({len(clips) - len(todo)} saved)")
 
@@ -278,17 +318,27 @@ def run_system(clips, split, system: dict, pool, store, args) -> list[dict]:
         key = (name, split, c["id"])
         sys_blocks, user = build_prompt(c, shots, pool, args)
         try:
-            raw = caller(sys_blocks, user, c, cache_key=f"ger-{shots}-{c['region']}")
-        except Exception as e:  # recorded; the clip then falls back to the top hypothesis
+            raw = caller(sys_blocks, user, c, cache_key=f"ger-{shots}-" + ("all" if NO_REGION else c["region"]))
+        except Exception as e:
+            if is_fatal(e):  # bad key, no access, unknown model: every call would fail the same way
+                raise FatalAPIError(f"{name}: {type(e).__name__}: {e}") from e
+            # Anything else is recorded; the clip falls back to the top hypothesis for now and
+            # is called again on the next run.
             raw = {"error": f"{type(e).__name__}: {e}", "stop_reason": None, "model": None, "usage": {}}
         store.put(key, raw)
 
     done = 0
-    with ThreadPoolExecutor(max_workers=args.workers) as ex:
-        for _ in as_completed([ex.submit(work, c) for c in todo]):
+    ex = ThreadPoolExecutor(max_workers=args.workers)
+    try:
+        for f in as_completed([ex.submit(work, c) for c in todo]):
+            f.result()
             done += 1
             if done % 100 == 0:
                 print(f"    {done}/{len(todo)}")
+    except FatalAPIError as e:
+        ex.shutdown(wait=True, cancel_futures=True)
+        raise SystemExit(f"Stopped: {e}\nNothing was saved for the failed calls; fix this and run again.")
+    ex.shutdown(wait=True)
     out = []
     for c in clips:
         raw = store.get((name, split, c["id"]))
@@ -366,9 +416,13 @@ def main() -> None:
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--dry-run", action="store_true", help="print one prompt and stop")
+    p.add_argument("--no-region", action="store_true",
+                   help="ablation: do not tell the LLM the region; few-shot examples from random regions")
     p.add_argument("--validation-only", action="store_true",
                    help="compare systems on validation and stop before test (smoke test: add --tune-limit 10)")
     args = p.parse_args()
+    global NO_REGION
+    NO_REGION = args.no_region
 
     tune = load_rescored(args.rescored_dir / f"rescored_{args.tune_split}.jsonl")
     test = load_rescored(args.rescored_dir / f"rescored_{args.test_split}.jsonl")
@@ -393,7 +447,10 @@ def main() -> None:
     for spec in args.models:
         caller = Caller(spec, args)
         for shots in (0, args.shots):
-            label = "zero-shot" if shots == 0 else f"{shots}-shot same region"
+            label = ("zero-shot" if shots == 0
+                     else f"{shots}-shot {'random regions' if NO_REGION else 'same region'}")
+            if NO_REGION:
+                label += ", no region given"
             systems.append({"name": f"{spec} | {label}", "spec": spec, "caller": caller, "shots": shots})
 
     # 1. Every model x variant on the same validation clips.
@@ -500,7 +557,7 @@ def main() -> None:
         "settings": {"models": args.models, "effort": args.effort, "shots": args.shots, "show": args.show,
                      "tune_clips": len(tune_sel), "chosen": chosen["name"],
                      "tested": [s["name"] for s in test_systems], "seed": args.seed,
-                     "system_prompt": SYSTEM_PROMPT},
+                     "system_prompt": system_prompt(), "no_region": NO_REGION},
         "tuning": tuning, "tuning_diagnostics": tune_diag, "test": overall,
         "bootstrap_delta_vs_greedy": {n: {k: dict(zip(("mean", "lo", "hi"), v)) for k, v in d.items()}
                                       for n, d in deltas.items()},
