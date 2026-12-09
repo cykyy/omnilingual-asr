@@ -11,8 +11,9 @@
 #
 # Steps, in order: env setup data eval_baseline eval_released train eval_new
 # epochs lm pack. Each writes its own log to rerun_artifacts/<step>.log.
-# `llm` (paid LLM API step) and `lm_rescore` (re-run the neural LM and rescoring on an
-# earlier lm step's saved outputs) run only when named.
+# `llm` (paid LLM API step), `lm_rescore` (re-run the neural LM and rescoring on an
+# earlier lm step's saved outputs) and `compare` (other systems on the test clips, for the
+# matched-scoring table) run only when named.
 
 set -euo pipefail
 
@@ -226,6 +227,30 @@ step_lm_rescore() {
     note "lm_rescore: done"
 }
 
+step_compare() {
+    # Other systems on the same test clips, for the matched-scoring table
+    # (scripts/compare/). Each model writes its TSV as it goes, so a stopped job keeps what
+    # it finished; a failure of one model does not stop the others.
+    # COMPARE_LIMIT=20 runs a quick check on 20 clips.
+    local out="$ART/compare" limit=()
+    [[ -n "${COMPARE_LIMIT:-}" ]] && limit=(--limit "$COMPARE_LIMIT")
+    mkdir -p "$out"
+    pip install -q transformers bnunicodenormalizer
+    # The container's scipy needs numpy 2; setup installs numpy 1.26, so use a scipy that works with it.
+    pip install -q "scipy<1.15"
+    note "compare: BRDialect"
+    python scripts/compare/transcribe_brdialect.py --split test --out "$out/brdialect.tsv" "${limit[@]}" \
+        || note "compare: BRDialect FAILED"
+    note "compare: omniASR_CTC_7B_v2"
+    python scripts/compare/transcribe_omni.py --model-card omniASR_CTC_7B_v2 --out "$out/omni_ctc_7b_v2.tsv" \
+        --batch-size 4 "${limit[@]}" || note "compare: omniASR_CTC_7B_v2 FAILED"
+    rm -rf "$HOME/.cache/fairseq2/assets" 2>/dev/null || true  # free the disk before the next 7B model
+    note "compare: omniASR_LLM_7B_v2"
+    python scripts/compare/transcribe_omni.py --model-card omniASR_LLM_7B_v2 --lang ben_Beng \
+        --out "$out/omni_llm_7b_v2.tsv" --batch-size 2 "${limit[@]}" || note "compare: omniASR_LLM_7B_v2 FAILED"
+    note "compare: done"
+}
+
 step_llm() {
     # Optional, paid: LLMs correct the rescored n-best lists (scripts/lm/llm_correct.py).
     # Not part of the default steps. Default models: Claude (ANTHROPIC_API_KEY or
@@ -260,7 +285,7 @@ STEPS=("$@")
 
 for s in "${STEPS[@]}"; do
     if ! declare -F "step_$s" >/dev/null; then
-        echo "Unknown step '$s'. Steps: ${ALL[*]} lm_rescore llm" >&2
+        echo "Unknown step '$s'. Steps: ${ALL[*]} lm_rescore compare llm" >&2
         exit 1
     fi
     note "step $s: start"
