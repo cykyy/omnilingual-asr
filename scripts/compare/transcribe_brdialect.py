@@ -5,6 +5,9 @@ with fine-tuned weights, plus a 5-gram KenLM. Loading and decoding follow the mo
 the base processor and model, the fine-tuned state dict, a pyctcdecode decoder built from the
 tokenizer vocabulary sorted by id, beam width 256, pyctcdecode's default LM weights.
 
+The base model is gated on Hugging Face: accept its terms with an account, then give that
+account's read token in HF_TOKEN.
+
 Writes a TSV with id, greedy (argmax, no LM) and lm (beam 256 + their 5-gram) columns, one
 row per clip, flushed as it goes; an existing file is resumed.
 
