@@ -109,7 +109,7 @@ the epoch count, the checkpoint hash and the LM results.
 ## Results of the December 2026 re-run
 
 Run on 5 December 2026 on AWS SageMaker, one GPU per run, with this script unchanged except
-for the fixes in commit `241dffb`. Test split, 2,132 clips, strict scoring.
+for the fixes in commit `858fe30`. Test split, 2,132 clips, strict scoring.
 
 **Setup checks** (on an L4):
 
