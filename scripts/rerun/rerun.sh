@@ -248,6 +248,12 @@ step_compare() {
     note "compare: omniASR_LLM_7B_v2"
     python scripts/compare/transcribe_omni.py --model-card omniASR_LLM_7B_v2 --lang ben_Beng \
         --out "$out/omni_llm_7b_v2.tsv" --batch-size 2 "${limit[@]}" || note "compare: omniASR_LLM_7B_v2 FAILED"
+    note "compare: MMS 1B all"
+    python scripts/compare/transcribe_hf.py --system mms --split test --out "$out/mms_1b_all.tsv" \
+        "${limit[@]}" || note "compare: MMS FAILED"
+    note "compare: Whisper large-v3"
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/compare/transcribe_hf.py --system whisper --split test --out "$out/whisper_large_v3.tsv" \
+        --batch-size 4 --chunk 32 "${limit[@]}" || note "compare: Whisper FAILED"
     note "compare: done"
 }
 
