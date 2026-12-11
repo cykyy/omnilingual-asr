@@ -235,9 +235,13 @@ step_compare() {
     local out="$ART/compare" limit=()
     [[ -n "${COMPARE_LIMIT:-}" ]] && limit=(--limit "$COMPARE_LIMIT")
     mkdir -p "$out"
-    pip install -q transformers bnunicodenormalizer
+    # transformers pinned to 5.27.0: the 10 Dec 2026 MMS/Whisper job did not log its version, but its
+    # error trace matches the line numbers of 5.27.0.
+    pip install -q "transformers==5.27.0" bnunicodenormalizer
     # The container's scipy needs numpy 2; setup installs numpy 1.26, so use a scipy that works with it.
     pip install -q "scipy<1.15"
+    # env.txt is written before these installs, so record their versions here.
+    note "compare: packages $(pip freeze | grep -iE '^(transformers|huggingface[-_]hub|tokenizers|bnunicodenormalizer|scipy)==' | tr '\n' ' ')"
     note "compare: BRDialect"
     python scripts/compare/transcribe_brdialect.py --split test --out "$out/brdialect.tsv" "${limit[@]}" \
         || note "compare: BRDialect FAILED"
